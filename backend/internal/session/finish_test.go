@@ -193,3 +193,31 @@ func TestSpectatorOfForfeitIsNotToldTheyWon(t *testing.T) {
 		t.Fatalf("winner got %+v, want a forfeit win", won)
 	}
 }
+
+// A player who leaves a tournament mid-match (ESC, then LEAVE MATCH) is
+// told it is cancelled, like everyone else, after their game_end.
+func TestLeaverIsToldTournamentIsCancelled(t *testing.T) {
+	h := newHarness(t)
+	code, conns, ids := startedTournament(h)
+	tour := h.manager.tournamentMgr.Get(code)
+	p1, _, _ := tour.GetCurrentMatch()
+	p1Conn := slices.Index(ids, p1.ClientID)
+	h.send(conns[0], "continue_tournament", nil)
+	eventually(t, "tournament match did not start", func() bool { return tour.GetActiveRoomID() != "" })
+	h.read(conns[p1Conn], "game_start", nil)
+	h.read(conns[p1Conn], "tournament_state", nil)
+
+	h.send(conns[p1Conn], "leave_tournament", nil)
+	var got []string
+	for _, typ := range drain(conns[p1Conn], 200*time.Millisecond) {
+		if typ != "game_state" && typ != "score_update" {
+			got = append(got, typ)
+		}
+	}
+	if !slices.Equal(got, []string{"game_end", "tournament_cancelled"}) {
+		t.Fatalf("leaver got %v, want game_end then tournament_cancelled", got)
+	}
+	if c := h.hub.GetClient(p1.ClientID); c.GetRoomID() != "" || c.GetTournamentID() != "" {
+		t.Fatalf("leaver still in room %q, tournament %q", c.GetRoomID(), c.GetTournamentID())
+	}
+}

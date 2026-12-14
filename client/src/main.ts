@@ -495,9 +495,9 @@ socket.on('game_end', (payload: GameEndPayload) => {
 });
 
 // --- Tournament socket listeners ---
-socket.on('tournament_cancelled', () => {
-  // Tournament was cancelled (a player left) — immediate cleanup for everyone.
-  // The server force-stops any active match, so we destroy everything here.
+// Leaves every tournament and game view for the lobby. The server ends any
+// active match before it cancels a tournament, so nothing is left running.
+function exitTournamentToLobby(message: string): void {
   currentTournamentCode = '';
   lastTournamentState = null;
   continueGate.reset();
@@ -518,11 +518,18 @@ socket.on('tournament_cancelled', () => {
   gameContainer.classList.add('hidden');
   gameContainer.innerHTML = '';
   lobby.classList.remove('hidden');
-  lastResult.textContent = 'Tournament cancelled — a player left';
+  lastResult.textContent = message;
   lastResult.style.color = '#f87171';
   setTimeout(() => { lastResult.textContent = ''; lastResult.style.color = ''; }, 4000);
   socket.send('list_matches', {});
   startMatchListPolling();
+}
+
+socket.on('tournament_cancelled', () => {
+  // A player who left has already gone back to the lobby; the server
+  // tells them too, which older pages rely on.
+  if (!currentTournamentCode) return;
+  exitTournamentToLobby('Tournament cancelled — a player left');
 });
 
 socket.on('tournament_created', (payload: TournamentCreatedPayload) => {
@@ -963,11 +970,10 @@ pauseLeaveBtn.addEventListener('click', () => {
     }
   } else {
     if (currentTournamentCode) {
-      // Tournament: leaving a match means leaving the tournament entirely
-      // which cancels it for everyone. Server handles all cleanup via
-      // tournament_cancelled message, so just send leave_tournament.
+      // Tournament: leaving a match means leaving the tournament entirely,
+      // which cancels it for everyone.
       socket.send('leave_tournament', {});
-      // Don't do local cleanup — tournament_cancelled handler will handle it
+      exitTournamentToLobby('You left the tournament');
     } else {
       // Regular match: forfeit
       socket.send('leave_match', {});

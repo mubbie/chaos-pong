@@ -1298,6 +1298,12 @@ func (m *Manager) handleLeaveTournament(client *ws.Client) {
 			}
 		}
 
+		// The leaver too: a player who leaves from a match has only had
+		// its game_end and is waiting for this to get back to the lobby.
+		client.SendMessage("tournament_cancelled", map[string]string{
+			"reason": "You left the tournament.",
+		})
+
 		m.tournamentMgr.RemoveTournament(t)
 		log.Printf("[tournament] %s removed (player left)", code)
 		return
