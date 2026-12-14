@@ -2,6 +2,7 @@ import Phaser from 'phaser';
 import type { GameEndPayload, MatchStatsPayload, RematchStatusPayload, PlayerInfo } from '../types/messages';
 import { SocketManager } from '../network/socket';
 import { spectatorEndText } from './endText';
+import { subscribeForScene } from '../network/subscribe';
 
 interface GameOverData extends GameEndPayload {
   myId: string;
@@ -271,11 +272,10 @@ export class GameOverScene extends Phaser.Scene {
           rematchBtn.disableInteractive();
         }
       };
-      socket.on('rematch_status', onRematchStatus);
-
-      this.events.on('shutdown', () => {
-        socket.off('rematch_status', onRematchStatus);
-      });
+      // Removed on shutdown and when main.ts destroys the Phaser game
+      // (PLAY AGAIN, rematch accepted); a rematch timeout arriving after
+      // that would otherwise write to destroyed text objects.
+      subscribeForScene(socket, this.events, { rematch_status: onRematchStatus });
     }
 
     // --- Play again / Return to lobby button ---

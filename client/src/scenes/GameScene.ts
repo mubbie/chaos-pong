@@ -2,6 +2,7 @@ import Phaser from 'phaser';
 import { SocketManager } from '../network/socket';
 import { SynthAudio } from '../audio/SynthAudio';
 import { showsForfeitWin } from './endText';
+import { subscribeForScene } from '../network/subscribe';
 import type { GameStartPayload, GameStatePayload, GameEndPayload, PowerUpFieldState, TauntBroadcastPayload, SpectatorReactionBroadcast } from '../types/messages';
 import { GameStatus, PowerUpType, POWERUP_NAMES, POWERUP_COLORS, TAUNT_EMOJIS, REACTION_EMOJIS } from '../types/messages';
 
@@ -184,6 +185,7 @@ export class GameScene extends Phaser.Scene {
   private onGameEnd!: (payload: GameEndPayload) => void;
   private onTaunt!: (payload: TauntBroadcastPayload) => void;
   private onSpectatorReaction!: (payload: SpectatorReactionBroadcast) => void;
+  private unsubscribe: () => void = () => {};
 
   // Spectator mode
   private isSpectator: boolean = false;
@@ -485,28 +487,32 @@ export class GameScene extends Phaser.Scene {
       if (!this.sceneActive) return;
       this.handleGameEnd(payload);
     };
-    socket.on('game_state', this.onGameState);
-    socket.on('game_end', this.onGameEnd);
     this.onTaunt = (payload: TauntBroadcastPayload) => {
       if (!this.sceneActive) return;
       this.handleTaunt(payload);
     };
-    socket.on('taunt', this.onTaunt);
     this.onSpectatorReaction = (payload: SpectatorReactionBroadcast) => {
       if (!this.sceneActive) return;
       this.handleSpectatorReaction(payload);
     };
-    socket.on('spectator_reaction', this.onSpectatorReaction);
+    const onSpectatorInfo = (info: { player1Name: string; player2Name: string; p1Score: number; p2Score: number }) => {
+      if (!this.sceneActive || !this.isSpectator) return;
+      this.p1NameText.setText(info.player1Name);
+      this.p2NameText.setText(info.player2Name);
+      this.p1ScoreText.setText(info.p1Score.toString());
+      this.p2ScoreText.setText(info.p2Score.toString());
+    };
+    // Removed on shutdown and when main.ts destroys the Phaser game.
+    this.unsubscribe = subscribeForScene(socket, this.events, {
+      game_state: this.onGameState,
+      game_end: this.onGameEnd,
+      taunt: this.onTaunt,
+      spectator_reaction: this.onSpectatorReaction,
+      spectator_info: onSpectatorInfo,
+    });
 
-    // Ensure socket handlers are cleaned up when the Phaser game is destroyed externally
-    // (e.g. phaserGame.destroy(true) from main.ts). Phaser's game.destroy() emits the
-    // DESTROY event, NOT SHUTDOWN, so the shutdown() lifecycle method won't fire.
-    this.events.on('destroy', () => {
+    this.events.once('destroy', () => {
       this.sceneActive = false;
-      socket.off('game_state', this.onGameState);
-      socket.off('game_end', this.onGameEnd);
-      socket.off('taunt', this.onTaunt);
-      socket.off('spectator_reaction', this.onSpectatorReaction);
       // Clean up taunt/reaction key listeners to prevent leaks
       for (const key of this.tauntKeys) {
         key.removeAllListeners();
@@ -517,21 +523,6 @@ export class GameScene extends Phaser.Scene {
         this.audio.destroy();
       }
     });
-
-    // Spectator-specific listeners
-    if (this.isSpectator) {
-      const onSpectatorInfo = (info: { player1Name: string; player2Name: string; p1Score: number; p2Score: number }) => {
-        this.p1NameText.setText(info.player1Name);
-        this.p2NameText.setText(info.player2Name);
-        this.p1ScoreText.setText(info.p1Score.toString());
-        this.p2ScoreText.setText(info.p2Score.toString());
-      };
-      socket.on('spectator_info', onSpectatorInfo);
-      // Clean up on both shutdown and destroy
-      const cleanupSpectatorInfo = () => socket.off('spectator_info', onSpectatorInfo);
-      this.events.on('shutdown', cleanupSpectatorInfo);
-      this.events.on('destroy', cleanupSpectatorInfo);
-    }
 
     // Spectator overlay
     if (this.isSpectator) {
@@ -552,11 +543,7 @@ export class GameScene extends Phaser.Scene {
       leaveBtn.on('pointerout', () => leaveBtn.setAlpha(0.6));
       leaveBtn.on('pointerdown', () => {
         SocketManager.getInstance().send('leave_spectate', {});
-        const sock = SocketManager.getInstance();
-        sock.off('game_state', this.onGameState);
-        sock.off('game_end', this.onGameEnd);
-        sock.off('taunt', this.onTaunt);
-        sock.off('spectator_reaction', this.onSpectatorReaction);
+        this.unsubscribe();
         if (onLeaveSpectate) onLeaveSpectate();
       });
     }
@@ -1986,10 +1973,7 @@ export class GameScene extends Phaser.Scene {
   private handleGameEnd(data: GameEndPayload): void {
     this.sceneActive = false;
     const socket = SocketManager.getInstance();
-    socket.off('game_state', this.onGameState);
-    socket.off('game_end', this.onGameEnd);
-    socket.off('taunt', this.onTaunt);
-    socket.off('spectator_reaction', this.onSpectatorReaction);
+    this.unsubscribe();
 
     if (this.isTournament) {
       // Tournament players + tournament spectators: main.ts handles cleanup via bracket
@@ -2061,11 +2045,7 @@ export class GameScene extends Phaser.Scene {
 
   shutdown(): void {
     this.sceneActive = false;
-    const socket = SocketManager.getInstance();
-    socket.off('game_state', this.onGameState);
-    socket.off('game_end', this.onGameEnd);
-    socket.off('taunt', this.onTaunt);
-    socket.off('spectator_reaction', this.onSpectatorReaction);
+    this.unsubscribe();
 
     // Clean up taunt key event listeners to prevent leaks
     for (const key of this.tauntKeys) {
