@@ -47,6 +47,12 @@ export class EarlyMessages {
     return held;
   }
 
+  /** Stops holding messages and drops any held, for a scene that will never be created. */
+  discard(): void {
+    this.stop();
+    this.held = [];
+  }
+
   private stop(): void {
     this.stopListening?.();
     this.stopListening = null;

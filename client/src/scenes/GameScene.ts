@@ -18,6 +18,11 @@ const earlyMessages = new EarlyMessages(['game_end', 'spectator_info']);
 export function holdMessagesUntilSceneReady(): void {
   earlyMessages.start(SocketManager.getInstance());
 }
+
+/** Called by main.ts whenever it destroys the Phaser game. */
+export function stopHoldingMessages(): void {
+  earlyMessages.discard();
+}
 export function setOnLeaveSpectate(cb: () => void): void {
   onLeaveSpectate = cb;
 }

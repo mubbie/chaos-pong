@@ -32,3 +32,16 @@ test('messages that arrive before the scene is ready are held for it', () => {
   assert.deepEqual(early.take(), []);
   assert.equal(socket.count(), 0);
 });
+
+test('a game destroyed before its scene is ready stops holding messages', () => {
+  const socket = new Bus();
+  const early = new EarlyMessages(['game_end', 'spectator_info']);
+  early.start(socket);
+  socket.emit('game_end', { winnerId: 'a' });
+  early.discard();
+  assert.equal(socket.count(), 0);
+  socket.emit('game_end', { winnerId: 'b' });
+  assert.deepEqual(early.take(), []);
+  early.discard(); // nothing held: a no-op
+  assert.equal(socket.count(), 0);
+});

@@ -2,7 +2,7 @@ import Phaser from 'phaser';
 import { SocketManager } from './network/socket';
 import { createStatsPoller } from './network/stats';
 import { SynthAudio } from './audio/SynthAudio';
-import { GameScene, holdMessagesUntilSceneReady, setOnLeaveSpectate, setOnPauseChanged } from './scenes/GameScene';
+import { GameScene, holdMessagesUntilSceneReady, setOnLeaveSpectate, setOnPauseChanged, stopHoldingMessages } from './scenes/GameScene';
 import { GameOverScene, setOnPlayAgain } from './scenes/GameOverScene';
 import type { GameStartPayload, QueueStatusPayload, ErrorPayload, RematchStatusPayload, MatchListPayload, GameEndPayload, TournamentCreatedPayload, TournamentStatePayload, BracketMatchInfo, PrivateLobbyCreatedPayload } from './types/messages';
 import { TournamentState } from './types/messages';
@@ -63,6 +63,14 @@ const controlsToggleBtn = document.getElementById('controls-toggle-btn')!;
 const controlsPanel = document.getElementById('controls-panel')!;
 
 let phaserGame: Phaser.Game | null = null;
+
+// Destroys the Phaser game and stops holding messages for its game scene,
+// which may not have been created yet.
+function destroyGame(): void {
+  stopHoldingMessages();
+  phaserGame?.destroy(true);
+  phaserGame = null;
+}
 let playerName = '';
 let currentRoomId = '';
 let isSpectating = false;
@@ -362,8 +370,7 @@ socket.on('game_start', (payload: GameStartPayload) => {
 
   // Destroy any existing Phaser instance to prevent leaks
   if (phaserGame) {
-    phaserGame.destroy(true);
-    phaserGame = null;
+    destroyGame();
     gameContainer.innerHTML = '';
   }
 
@@ -399,8 +406,7 @@ socket.on('rematch_status', (payload: RematchStatusPayload) => {
     currentRoomId = '';
     isSpectating = false;
     if (phaserGame) {
-      phaserGame.destroy(true);
-      phaserGame = null;
+      destroyGame();
     }
     mobileHud.classList.add('hidden');
     gameContainer.innerHTML = '';
@@ -414,8 +420,7 @@ setOnPlayAgain(() => {
   currentRoomId = '';
   isSpectating = false;
   if (phaserGame) {
-    phaserGame.destroy(true);
-    phaserGame = null;
+    destroyGame();
   }
   gameContainer.classList.add('hidden');
   mobileHud.classList.add('hidden');
@@ -445,8 +450,7 @@ setOnLeaveSpectate(() => {
   isSpectating = false;
   currentRoomId = '';
   if (phaserGame) {
-    phaserGame.destroy(true);
-    phaserGame = null;
+    destroyGame();
   }
   gameContainer.classList.add('hidden');
   mobileHud.classList.add('hidden');
@@ -503,8 +507,7 @@ function exitTournamentToLobby(message: string): void {
   continueGate.reset();
   // Destroy Phaser if a game is running
   if (phaserGame) {
-    phaserGame.destroy(true);
-    phaserGame = null;
+    destroyGame();
   }
 
   // Clean up all tournament & game UI
@@ -590,8 +593,7 @@ function updateTournamentUI(payload: TournamentStatePayload): void {
     if (payload.state === TournamentState.Complete) {
       // Ensure Phaser is cleaned up when tournament completes
       if (phaserGame) {
-        phaserGame.destroy(true);
-        phaserGame = null;
+        destroyGame();
         gameContainer.classList.add('hidden');
         gameContainer.innerHTML = '';
       }
@@ -950,8 +952,7 @@ pauseLeaveBtn.addEventListener('click', () => {
     isSpectating = false;
     currentRoomId = '';
     if (phaserGame) {
-      phaserGame.destroy(true);
-      phaserGame = null;
+      destroyGame();
     }
     gameContainer.classList.add('hidden');
     gameContainer.innerHTML = '';
@@ -980,8 +981,7 @@ pauseLeaveBtn.addEventListener('click', () => {
       currentRoomId = '';
       isSpectating = false;
       if (phaserGame) {
-        phaserGame.destroy(true);
-        phaserGame = null;
+        destroyGame();
       }
       gameContainer.classList.add('hidden');
       gameContainer.innerHTML = '';
@@ -1036,8 +1036,7 @@ socket.on('_reconnected', () => {
   hidePauseMenu();
   mobileHud.classList.add('hidden');
   if (phaserGame) {
-    phaserGame.destroy(true);
-    phaserGame = null;
+    destroyGame();
   }
   gameContainer.classList.add('hidden');
   gameContainer.innerHTML = '';
