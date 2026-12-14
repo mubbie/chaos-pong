@@ -7,12 +7,14 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/mubbie/chaos-pong/backend/internal/game"
 	"github.com/mubbie/chaos-pong/backend/internal/matchmaking"
 	"github.com/mubbie/chaos-pong/backend/internal/tournament"
 	"github.com/mubbie/chaos-pong/backend/internal/ws"
+	"github.com/rivo/uniseg"
 )
 
 // Manager tracks all active game rooms and coordinates lifecycle.
@@ -72,27 +74,76 @@ var lobbyMessages = map[string]bool{
 	"leave_private":       true,
 }
 
-// maxNameRunes matches the name field's maxlength in the client.
-const maxNameRunes = 16
+// Display names are capped at 16 characters as a reader sees them (grapheme
+// clusters, so a flag or a joined emoji counts once and is never cut in
+// half) and at 128 bytes, which bounds a name made of long joined emoji.
+// Anything the client's name field accepts (maxlength 16, counted in UTF-16
+// code units, so at most 48 bytes) fits within both.
+const (
+	maxNameGraphemes = 16
+	maxNameBytes     = 128
+)
 
-// cleanName trims a display name, drops control and invisible formatting
-// characters (newlines that forge log lines, bidi overrides, zero-width
-// spaces) and caps its length. Names are echoed to other players and
-// included in every game_state frame.
+const (
+	zwnj = '\u200c' // zero-width non-joiner
+	zwj  = '\u200d' // zero-width joiner
+)
+
+func isJoiner(r rune) bool { return r == zwj || r == zwnj }
+
+// dropRune reports whether r is removed from names: control characters,
+// line and paragraph separators, and invisible formatting characters (bidi
+// overrides, zero-width spaces, tag characters) apart from the joiners,
+// plus the Hangul fillers that render as blank.
+func dropRune(r rune) bool {
+	switch {
+	case r == utf8.RuneError, unicode.IsControl(r), unicode.In(r, unicode.Zl, unicode.Zp):
+		return true
+	case unicode.Is(unicode.Cf, r):
+		return !isJoiner(r)
+	}
+	switch r {
+	case '\u115f', '\u1160', '\u3164', '\uffa0':
+		return true
+	}
+	return false
+}
+
+// cleanName trims a display name, drops characters that could forge log
+// lines, reorder text or hide it, and caps its length. Names are echoed to
+// other players and included in every game_state frame.
 func cleanName(name string) string {
-	var b strings.Builder
-	n := 0
-	for _, r := range strings.TrimSpace(name) {
-		if n == maxNameRunes {
-			break
+	var kept []rune
+	for _, r := range name {
+		if !dropRune(r) {
+			kept = append(kept, r)
 		}
-		if r == unicode.ReplacementChar || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+	}
+	// A zero-width joiner or non-joiner only means something between two
+	// visible characters (emoji sequences, Persian and Indic scripts).
+	visible := func(i int) bool {
+		return i >= 0 && i < len(kept) && !isJoiner(kept[i]) && !unicode.IsSpace(kept[i])
+	}
+	var b strings.Builder
+	for i, r := range kept {
+		if isJoiner(r) && (!visible(i-1) || !visible(i+1)) {
 			continue
 		}
 		b.WriteRune(r)
-		n++
 	}
-	return strings.TrimSpace(b.String())
+
+	rest := strings.TrimSpace(b.String())
+	end, state := 0, -1
+	for n := 0; n < maxNameGraphemes && rest != ""; n++ {
+		var cluster string
+		cluster, rest, _, state = uniseg.FirstGraphemeClusterInString(rest, state)
+		if end+len(cluster) > maxNameBytes {
+			break
+		}
+		end += len(cluster)
+	}
+	cut := strings.TrimSpace(b.String())[:end]
+	return strings.TrimRightFunc(cut, func(r rune) bool { return unicode.IsSpace(r) || isJoiner(r) })
 }
 
 // applyName sets the client's name from a request, keeping its current

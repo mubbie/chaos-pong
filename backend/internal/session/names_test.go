@@ -4,6 +4,11 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"unicode"
+	"unicode/utf16"
+	"unicode/utf8"
+
+	"github.com/rivo/uniseg"
 )
 
 func TestCleanName(t *testing.T) {
@@ -22,6 +27,109 @@ func TestCleanName(t *testing.T) {
 			t.Errorf("cleanName(%q) = %q, want %q", in, got, strings.TrimSpace(want))
 		}
 	}
+}
+
+// Names made of joined emoji, flags, skin tones and scripts that need
+// zero-width joiners survive intact, and the length cut never splits what
+// a reader sees as one character.
+func TestCleanNameKeepsGraphemes(t *testing.T) {
+	keep := []string{
+		"👨‍👩‍👧 family",
+		"👩‍💻 dev",
+		"🏳️‍🌈",
+		"👍🏽 ok",
+		"🇳🇬🇬🇧",
+		"می‌خواهم", // Persian with a zero-width non-joiner
+		"क्‍ष",     // Devanagari with a zero-width joiner
+		"Zoë",
+		"Zoe\u0308", // e + combining diaeresis
+	}
+	for _, in := range keep {
+		if got := cleanName(in); got != in {
+			t.Errorf("cleanName(%q) = %q, want it unchanged", in, got)
+		}
+	}
+
+	for in, want := range map[string]string{
+		// Cut at 16 characters, not 16 code points.
+		strings.Repeat("🇳🇬", 20):      strings.Repeat("🇳🇬", 16),
+		strings.Repeat("👍🏽", 20):      strings.Repeat("👍🏽", 16),
+		strings.Repeat("e\u0301", 20): strings.Repeat("e\u0301", 16),
+		"abcdefghijklmno👨‍👩‍👧":        "abcdefghijklmno👨‍👩‍👧",
+		// Long joined sequences stop at the byte cap, between characters.
+		strings.Repeat("👨🏻‍👩🏻‍👧🏻‍👦🏻", 5): strings.Repeat("👨🏻‍👩🏻‍👧🏻‍👦🏻", 3),
+		// Joiners only between two characters.
+		"\u200dSam\u200d":     "Sam",
+		"Sam\u200d \u200dLee": "Sam Lee",
+		"\u200c\u200d\u200c":  "",
+		"a\u200d\u200db":      "ab",
+		// Line and paragraph separators, bidi and tag characters.
+		"Sam\u2028Lee\u2029": "SamLee",
+		"\u202eevil\u2066":   "evil",
+		"tag\U000E0041":      "tag",
+		"\u3164\u115f":       "",
+		// Invisible characters do not hide leading spaces from trimming.
+		"\u200b" + strings.Repeat(" ", 16) + "Bob": "Bob",
+		"\u2028   Bob   \u200b":                    "Bob",
+	} {
+		if got := cleanName(in); got != want {
+			t.Errorf("cleanName(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// Anything the client's name field accepts (maxlength 16, counted in UTF-16
+// code units) passes through unchanged apart from trimming.
+func TestCleanNameAcceptsWhatTheClientAllows(t *testing.T) {
+	for _, in := range []string{
+		strings.Repeat("W", 16),
+		strings.Repeat("😀", 8),
+		strings.Repeat("語", 16),
+		"👨‍👩‍👧‍👦abcde",
+	} {
+		if n := len(utf16.Encode([]rune(in))); n > 16 {
+			t.Fatalf("test input %q is %d UTF-16 units", in, n)
+		}
+		if got := cleanName(in); got != in {
+			t.Errorf("cleanName(%q) = %q", in, got)
+		}
+	}
+}
+
+func FuzzCleanName(f *testing.F) {
+	for _, s := range []string{"Sam", "👨‍👩‍👧", "a\u200d", "\u200b   x", "🇳🇬🇳", "e\u0301\u0301\u0301", "\xff\xfe"} {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, in string) {
+		out := cleanName(in)
+		if !utf8.ValidString(out) {
+			t.Fatalf("invalid UTF-8: %q", out)
+		}
+		if n := uniseg.GraphemeClusterCount(out); n > maxNameGraphemes {
+			t.Fatalf("%d characters: %q", n, out)
+		}
+		if len(out) > maxNameBytes {
+			t.Fatalf("%d bytes: %q", len(out), out)
+		}
+		if out != strings.TrimSpace(out) {
+			t.Fatalf("untrimmed: %q", out)
+		}
+		rs := []rune(out)
+		for i, r := range rs {
+			if isJoiner(r) {
+				if i == 0 || i == len(rs)-1 || isJoiner(rs[i-1]) || isJoiner(rs[i+1]) || unicode.IsSpace(rs[i-1]) || unicode.IsSpace(rs[i+1]) {
+					t.Fatalf("stray joiner at %d: %q", i, out)
+				}
+				continue
+			}
+			if dropRune(r) {
+				t.Fatalf("kept %U: %q", r, out)
+			}
+		}
+		if again := cleanName(out); again != out {
+			t.Fatalf("not idempotent: %q -> %q", out, again)
+		}
+	})
 }
 
 func TestHostileNameIsCleanedBeforeBroadcast(t *testing.T) {
