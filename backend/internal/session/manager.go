@@ -87,6 +87,10 @@ var lobbyMessages = map[string]bool{
 const (
 	maxNameGraphemes = 16
 	maxNameBytes     = 128
+	// maxMarkRun caps a run of combining marks on one character. Real text
+	// stacks a few; dozens ("zalgo" text) spill over neighbouring lines.
+	// The client field allows at most 15 after one base character.
+	maxMarkRun = 16
 )
 
 const (
@@ -114,15 +118,39 @@ func dropRune(r rune) bool {
 	return false
 }
 
+func isMark(r rune) bool { return unicode.In(r, unicode.Mn, unicode.Me) }
+
+// isVisible reports whether r shows up on its own: a letter, digit,
+// punctuation or symbol that is not one of the characters that render as
+// blank (Hangul fillers, the Khmer inherent vowels, the braille blank).
+func isVisible(r rune) bool {
+	return unicode.In(r, unicode.L, unicode.N, unicode.P, unicode.S) &&
+		!unicode.Is(unicode.Other_Default_Ignorable_Code_Point, r) && r != '\u2800'
+}
+
+func hasVisible(s string) bool {
+	return strings.IndexFunc(s, isVisible) >= 0
+}
+
 // cleanName trims a display name, drops characters that could forge log
 // lines, reorder text or hide it, and caps its length. Names are echoed to
-// other players and included in every game_state frame.
+// other players and included in every game_state frame. A name with
+// nothing visible left in it comes back empty.
 func cleanName(name string) string {
 	var kept []rune
+	marks := 0
 	for _, r := range name {
-		if !dropRune(r) {
-			kept = append(kept, r)
+		if dropRune(r) {
+			continue
 		}
+		if isMark(r) {
+			if marks++; marks > maxMarkRun {
+				continue
+			}
+		} else {
+			marks = 0
+		}
+		kept = append(kept, r)
 	}
 	// A zero-width joiner or non-joiner only means something between two
 	// visible characters (emoji sequences, Persian and Indic scripts).
@@ -137,18 +165,32 @@ func cleanName(name string) string {
 		b.WriteRune(r)
 	}
 
-	rest := strings.TrimSpace(b.String())
-	end, state := 0, -1
+	trimmed := strings.TrimSpace(b.String())
+	rest, end, state := trimmed, 0, -1
 	for n := 0; n < maxNameGraphemes && rest != ""; n++ {
 		var cluster string
 		cluster, rest, _, state = uniseg.FirstGraphemeClusterInString(rest, state)
 		if end+len(cluster) > maxNameBytes {
+			if end == 0 {
+				// The first character alone is over the cap (a long
+				// joined emoji sequence or jamo run): cut it between
+				// code points rather than return nothing.
+				for _, r := range cluster {
+					if end+utf8.RuneLen(r) > maxNameBytes {
+						break
+					}
+					end += utf8.RuneLen(r)
+				}
+			}
 			break
 		}
 		end += len(cluster)
 	}
-	cut := strings.TrimSpace(b.String())[:end]
-	return strings.TrimRightFunc(cut, func(r rune) bool { return unicode.IsSpace(r) || isJoiner(r) })
+	cut := strings.TrimRightFunc(trimmed[:end], func(r rune) bool { return unicode.IsSpace(r) || isJoiner(r) })
+	if !hasVisible(cut) {
+		return ""
+	}
+	return cut
 }
 
 // applyName sets the client's name from a request, keeping its current

@@ -8,6 +8,7 @@ import (
 	"unicode/utf16"
 	"unicode/utf8"
 
+	"github.com/mubbie/chaos-pong/backend/internal/ws"
 	"github.com/rivo/uniseg"
 )
 
@@ -78,6 +79,54 @@ func TestCleanNameKeepsGraphemes(t *testing.T) {
 	}
 }
 
+// A name whose first character is longer than the byte cap is cut between
+// code points rather than dropped, and runs of combining marks are capped.
+func TestCleanNameLongFirstCharacter(t *testing.T) {
+	zalgo := "a" + strings.Repeat("\u0301", 70)
+	if got, want := cleanName(zalgo), "a"+strings.Repeat("\u0301", maxMarkRun); got != want {
+		t.Errorf("cleanName(a + 70 marks) = %q, want a + %d marks", got, maxMarkRun)
+	}
+	if got := cleanName("Bob " + zalgo); got != "Bob a"+strings.Repeat("\u0301", maxMarkRun) {
+		t.Errorf("cleanName(Bob + zalgo) = %q", got)
+	}
+	chain := strings.Repeat("👨\u200d", 20) + "👨" // one 144-byte character
+	got := cleanName(chain)
+	if got == "" || len(got) > maxNameBytes || !strings.HasPrefix(chain, got) || strings.HasSuffix(got, "\u200d") {
+		t.Errorf("cleanName(long joined emoji) = %q", got)
+	}
+	jamo := strings.Repeat("\u1100", 60) + "\u1161" // one 183-byte Hangul syllable
+	if got := cleanName(jamo); got == "" || len(got) > maxNameBytes {
+		t.Errorf("cleanName(long jamo syllable) = %q", got)
+	}
+}
+
+// Names with nothing a reader can see are treated as no name at all.
+func TestCleanNameBlank(t *testing.T) {
+	for _, in := range []string{
+		"\u2800",              // braille blank
+		"\u2800\u2800 \u2800", // braille blanks and a space
+		"\u034f",              // combining grapheme joiner
+		"\ufe0f",              // lone variation selector
+		"\u180b",              // Mongolian variation selector
+		"\u17b4\u17b5",        // Khmer inherent vowels
+		"\u0301\u0301",        // marks with nothing to mark
+		"\u3000\u2003",        // wide spaces
+	} {
+		if got := cleanName(in); got != "" {
+			t.Errorf("cleanName(%q) = %q, want blank", in, got)
+		}
+	}
+	for _, in := range []string{"\u2800Bob", "❤\ufe0f", "x\u034fy", "·", "1", "ᠠ\u180b"} {
+		if got := cleanName(in); got != in {
+			t.Errorf("cleanName(%q) = %q, want it unchanged", in, got)
+		}
+	}
+	c := &ws.Client{ID: "c", Send: make(chan []byte, 1)}
+	if got := applyName(c, "\u2800\u2800"); got != "Player" {
+		t.Errorf("blank name applied as %q, want Player", got)
+	}
+}
+
 // Anything the client's name field accepts (maxlength 16, counted in UTF-16
 // code units) passes through unchanged apart from trimming.
 func TestCleanNameAcceptsWhatTheClientAllows(t *testing.T) {
@@ -97,7 +146,7 @@ func TestCleanNameAcceptsWhatTheClientAllows(t *testing.T) {
 }
 
 func FuzzCleanName(f *testing.F) {
-	for _, s := range []string{"Sam", "👨\u200d👩\u200d👧", "a\u200d", "\u200b   x", "🇳🇬🇳", "e\u0301\u0301\u0301", "\xff\xfe"} {
+	for _, s := range []string{"Sam", "👨\u200d👩\u200d👧", "a\u200d", "\u200b   x", "🇳🇬🇳", "e\u0301\u0301\u0301", "\xff\xfe", "\u2800", "a" + strings.Repeat("\u0301", 70)} {
 		f.Add(s)
 	}
 	f.Fuzz(func(t *testing.T, in string) {
@@ -125,6 +174,9 @@ func FuzzCleanName(f *testing.F) {
 			if dropRune(r) {
 				t.Fatalf("kept %U: %q", r, out)
 			}
+		}
+		if out != "" && !hasVisible(out) {
+			t.Fatalf("nothing visible: %q", out)
 		}
 		if again := cleanName(out); again != out {
 			t.Fatalf("not idempotent: %q -> %q", out, again)
