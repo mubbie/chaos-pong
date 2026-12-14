@@ -28,24 +28,32 @@ export class SocketManager {
   }
 
   connect(): void {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) return;
+    if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) return;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
     this.intentionalClose = false;
 
     const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    this.ws = new WebSocket(`${protocol}//${location.host}/ws`);
+    const socket = new WebSocket(`${protocol}//${location.host}/ws`);
 
-    this.ws.onopen = () => {
+    this.ws = socket;
+    socket.onopen = () => {
+      if (this.ws !== socket) return;
       this._connected = true;
       this.reconnectAttempts = 0;
       console.log('[socket] connected');
       this.dispatch('_connected', {});
     };
 
-    this.ws.onclose = () => {
-      const wasConnected = this._connected;
+    socket.onclose = () => {
+      if (this.ws !== socket) return;
+      this.ws = null;
       this._connected = false;
       console.log('[socket] disconnected');
       this.dispatch('_disconnected', {});
+      if (this.ws) return;
 
       // Auto-reconnect unless intentionally closed
       if (!this.intentionalClose && this.reconnectAttempts < RECONNECT_MAX_ATTEMPTS) {
@@ -56,7 +64,7 @@ export class SocketManager {
         this.reconnectAttempts++;
         console.log(`[socket] reconnecting in ${Math.round(delay)}ms (attempt ${this.reconnectAttempts})`);
         this.reconnectTimer = setTimeout(() => {
-          this.ws = null;
+          this.reconnectTimer = null;
           this.connect();
         }, delay);
       } else if (this.reconnectAttempts >= RECONNECT_MAX_ATTEMPTS) {
@@ -65,11 +73,13 @@ export class SocketManager {
       }
     };
 
-    this.ws.onerror = (err) => {
+    socket.onerror = (err) => {
+      if (this.ws !== socket) return;
       console.error('[socket] error', err);
     };
 
-    this.ws.onmessage = (event: MessageEvent) => {
+    socket.onmessage = (event: MessageEvent) => {
+      if (this.ws !== socket) return;
       let envelope: Envelope;
       try {
         envelope = JSON.parse(event.data);
@@ -92,8 +102,11 @@ export class SocketManager {
       this.reconnectTimer = null;
     }
     if (this.ws) {
-      this.ws.close();
+      const socket = this.ws;
       this.ws = null;
+      this._connected = false;
+      socket.close();
+      this.dispatch('_disconnected', {});
     }
   }
 

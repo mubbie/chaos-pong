@@ -136,13 +136,14 @@ type tauntBroadcastPayload struct {
 }
 
 type rematchState struct {
-	RoomID    string
-	Player1ID string
-	Player2ID string
-	P1Name    string
-	P2Name    string
-	Requests  map[string]bool
-	Timer     *time.Timer
+	RoomID     string
+	Player1ID  string
+	Player2ID  string
+	P1Name     string
+	P2Name     string
+	ScoreToWin int
+	Requests   map[string]bool
+	Timer      *time.Timer
 }
 
 type rematchRequestPayload struct {
@@ -302,6 +303,10 @@ func (m *Manager) RouteMessage(client *ws.Client, envelope ws.Envelope) {
 }
 
 func (m *Manager) handleJoinQueue(client *ws.Client, payload json.RawMessage) {
+	if client.GetTournamentID() != "" {
+		client.SendMessage("error", errorPayload{Code: "ALREADY_IN_TOURNAMENT", Message: "Leave the tournament first."})
+		return
+	}
 	// Reject if already in a game
 	if client.GetRoomID() != "" {
 		client.SendMessage("error", errorPayload{
@@ -501,10 +506,10 @@ func (m *Manager) handleRematchRequest(client *ws.Client, payload json.RawMessag
 	}
 
 	// Create new room with the same players
-	m.createRoom(&matchmaking.MatchResult{
+	m.createRoomWithOptions(&matchmaking.MatchResult{
 		Player1: matchmaking.QueueEntry{ClientID: rs.Player1ID, Name: rs.P1Name, JoinedAt: time.Now()},
 		Player2: matchmaking.QueueEntry{ClientID: rs.Player2ID, Name: rs.P2Name, JoinedAt: time.Now()},
-	})
+	}, rs.ScoreToWin)
 }
 
 func (m *Manager) handleListMatches(client *ws.Client) {
@@ -790,12 +795,13 @@ func (m *Manager) createRoomWithOptions(match *matchmaking.MatchResult, scoreToW
 		// Create rematch opportunity
 		m.rematchMu.Lock()
 		rs := &rematchState{
-			RoomID:    roomID,
-			Player1ID: c1.ID,
-			Player2ID: c2.ID,
-			P1Name:    c1.Name,
-			P2Name:    c2.Name,
-			Requests:  make(map[string]bool),
+			RoomID:     roomID,
+			Player1ID:  c1.ID,
+			Player2ID:  c2.ID,
+			P1Name:     match.Player1.Name,
+			P2Name:     match.Player2.Name,
+			ScoreToWin: scoreToWin,
+			Requests:   make(map[string]bool),
 		}
 		rs.Timer = time.AfterFunc(10*time.Second, func() {
 			m.rematchMu.Lock()
