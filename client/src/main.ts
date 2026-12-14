@@ -1046,6 +1046,22 @@ socket.on('_reconnect_failed', () => {
   joinBtn.disabled = false;
 });
 
+// --- Live stats (players online, games, queue) ---
+// The server renders the line as a small HTML fragment of numbers.
+const liveStats = document.getElementById('live-stats');
+async function refreshLiveStats(): Promise<void> {
+  if (!liveStats || document.hidden) return;
+  try {
+    const res = await fetch('/api/stats');
+    if (res.ok) liveStats.innerHTML = await res.text();
+  } catch {
+    // Offline or restarting; keep the last value and try again later.
+  }
+}
+refreshLiveStats();
+window.setInterval(refreshLiveStats, 5000);
+document.addEventListener('visibilitychange', refreshLiveStats);
+
 // --- Touch device: toggle control info panels ---
 if (isMobileDevice) {
   if (desktopControlsInfo) desktopControlsInfo.classList.add('hidden');

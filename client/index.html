@@ -129,14 +129,11 @@
       </div>
     </div>
 
-    <!-- HTMX live stats -->
+    <!-- Live stats (polled by main.ts) -->
     <div class="mt-4 pt-4 border-t border-white/[0.05]">
       <div
         id="live-stats"
         class="text-neutral-500 text-xs flex items-center justify-center gap-2"
-        hx-get="/api/stats"
-        hx-trigger="every 5s"
-        hx-swap="innerHTML"
       ></div>
     </div>
 
@@ -258,7 +255,6 @@
     </div>
   </div>
 
-  <script src="https://unpkg.com/htmx.org@2.0.4"></script>
   <script type="module" src="/src/main.ts"></script>
 </body>
 </html>
