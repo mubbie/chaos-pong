@@ -208,3 +208,23 @@ func (s *syncBuffer) String() string {
 	defer s.mu.Unlock()
 	return s.b.String()
 }
+
+// A panic during the upgrade (here from the origin check, which Upgrade
+// calls) gives back the connection slot it reserved. net/http recovers the
+// panic, so a leaked slot would stay counted until the cap was reached.
+func TestPanicDuringUpgradeReleasesSlot(t *testing.T) {
+	log.SetOutput(io.Discard)
+	defer log.SetOutput(os.Stderr)
+	hub := NewHub()
+	go hub.Run()
+	srv := httptest.NewServer(HandleWebSocket(hub, nil, func(string) bool { panic("origin check failed") }))
+	defer srv.Close()
+	header := http.Header{"Origin": []string{"https://example.test"}}
+	if c, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), header); err == nil {
+		c.Close()
+		t.Fatal("upgrade succeeded")
+	}
+	if n := hub.slots.Load(); n != 0 {
+		t.Fatalf("%d connection slots still reserved after a failed upgrade", n)
+	}
+}

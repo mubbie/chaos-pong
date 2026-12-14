@@ -41,9 +41,17 @@ func HandleWebSocket(hub *Hub, router MessageRouter, checkOrigin OriginChecker) 
 			http.Error(w, "server is full, try again shortly", http.StatusServiceUnavailable)
 			return
 		}
+		// The slot belongs to the client once it is registered; give it
+		// back on every other way out, including a panic, which net/http
+		// would recover from with the slot still counted.
+		registered := false
+		defer func() {
+			if !registered {
+				hub.release()
+			}
+		}()
 		conn, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
-			hub.release()
 			return // Upgrade has already replied with the error
 		}
 
@@ -56,10 +64,10 @@ func HandleWebSocket(hub *Hub, router MessageRouter, checkOrigin OriginChecker) 
 
 		if !hub.add(client) {
 			// Shutting down: send this one away like the others.
-			hub.release()
 			closeGoingAway(conn, closeWriteWait)
 			return
 		}
+		registered = true
 		log.Printf("[hub] client registered: %s", client.ID)
 
 		// Send client their assigned ID immediately
