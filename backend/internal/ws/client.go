@@ -174,7 +174,7 @@ func (c *Client) ReadPump(router MessageRouter) {
 		c.mu.Lock()
 		c.leaving = true
 		c.mu.Unlock()
-		router.HandleDisconnect(c.ID)
+		c.disconnect(router)
 		c.Hub.unregister <- c
 		c.Conn.Close()
 	}()
@@ -255,6 +255,18 @@ func (c *Client) route(router MessageRouter, env Envelope) (ok bool) {
 	}()
 	router.RouteMessage(c, env)
 	return true
+}
+
+// disconnect runs the router's cleanup for this client. A panic there is
+// logged rather than crashing the server, and the client is still removed
+// from the hub.
+func (c *Client) disconnect(router MessageRouter) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("[client] panic cleaning up after %s: %v\n%s", c.ID, r, debug.Stack())
+		}
+	}()
+	router.HandleDisconnect(c.ID)
 }
 
 // WritePump writes messages from the Send channel to the WebSocket.

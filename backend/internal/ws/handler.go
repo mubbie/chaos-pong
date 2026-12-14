@@ -3,6 +3,8 @@ package ws
 import (
 	"log"
 	"net/http"
+	"sync"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
@@ -14,6 +16,8 @@ type OriginChecker func(origin string) bool
 // HandleWebSocket upgrades the HTTP connection and creates a Client.
 // The checkOrigin function controls which origins are accepted.
 func HandleWebSocket(hub *Hub, router MessageRouter, checkOrigin OriginChecker) http.HandlerFunc {
+	// Anyone can send any Origin header, as often as they like.
+	rejected := &logLimiter{every: 10 * time.Second}
 	upgrader := websocket.Upgrader{
 		ReadBufferSize:  1024,
 		WriteBufferSize: 1024,
@@ -24,21 +28,23 @@ func HandleWebSocket(hub *Hub, router MessageRouter, checkOrigin OriginChecker) 
 			}
 			allowed := checkOrigin(origin)
 			if !allowed {
-				log.Printf("[ws] rejected origin: %s", origin)
+				if ok, suppressed := rejected.allow(); ok {
+					log.Printf("[ws] rejected origin %q (%d more since the last report)", truncate(origin, 128), suppressed)
+				}
 			}
 			return allowed
 		},
 	}
 
 	return func(w http.ResponseWriter, r *http.Request) {
-		if hub.Full() {
+		if !hub.reserve() {
 			http.Error(w, "server is full, try again shortly", http.StatusServiceUnavailable)
 			return
 		}
 		conn, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
-			log.Printf("[ws] upgrade error: %v", err)
-			return
+			hub.release()
+			return // Upgrade has already replied with the error
 		}
 
 		client := &Client{
@@ -48,7 +54,13 @@ func HandleWebSocket(hub *Hub, router MessageRouter, checkOrigin OriginChecker) 
 			Send: make(chan []byte, sendBufSize),
 		}
 
-		hub.register <- client
+		if !hub.add(client) {
+			// Shutting down: send this one away like the others.
+			hub.release()
+			closeGoingAway(conn, closeWriteWait)
+			return
+		}
+		log.Printf("[hub] client registered: %s", client.ID)
 
 		// Send client their assigned ID immediately
 		client.SendMessage("welcome", map[string]string{"id": client.ID})
@@ -56,4 +68,32 @@ func HandleWebSocket(hub *Hub, router MessageRouter, checkOrigin OriginChecker) 
 		go client.WritePump()
 		go client.ReadPump(router)
 	}
+}
+
+// logLimiter allows one log line per interval and counts the rest.
+type logLimiter struct {
+	every      time.Duration
+	mu         sync.Mutex
+	last       time.Time
+	suppressed int
+}
+
+func (l *logLimiter) allow() (ok bool, suppressed int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if now := time.Now(); l.last.IsZero() || now.Sub(l.last) >= l.every {
+		l.last = now
+		suppressed, l.suppressed = l.suppressed, 0
+		return true, suppressed
+	}
+	l.suppressed++
+	return false, 0
+}
+
+// truncate shortens s to at most n bytes.
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "..."
 }
