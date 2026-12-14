@@ -38,7 +38,7 @@ type MessageRouter interface {
 // Client represents a single WebSocket connection.
 type Client struct {
 	ID           string
-	Name         string
+	Name         string // guarded by mu; use GetName/SetName once the client is live
 	Conn         *websocket.Conn
 	Hub          *Hub
 	Send         chan []byte
@@ -47,6 +47,7 @@ type Client struct {
 	router       MessageRouter
 	mu           sync.Mutex
 	closed       bool
+	leaving      bool
 }
 
 // SendMessage marshals and enqueues a message for the write pump.
@@ -94,6 +95,27 @@ func (c *Client) Close() {
 	}
 }
 
+// isLeaving reports whether the connection has ended and is being cleaned up.
+func (c *Client) isLeaving() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.leaving
+}
+
+// SetName safely sets the display name for this client.
+func (c *Client) SetName(name string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.Name = name
+}
+
+// GetName safely gets the display name for this client.
+func (c *Client) GetName() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.Name
+}
+
 // SetRoomID safely sets the room ID for this client.
 func (c *Client) SetRoomID(roomID string) {
 	c.mu.Lock()
@@ -128,6 +150,11 @@ func (c *Client) GetTournamentID() string {
 func (c *Client) ReadPump(router MessageRouter) {
 	c.router = router
 	defer func() {
+		// Hide the client from lookups first so nothing starts a match
+		// with a connection that is already going away.
+		c.mu.Lock()
+		c.leaving = true
+		c.mu.Unlock()
 		router.HandleDisconnect(c.ID)
 		c.Hub.unregister <- c
 		c.Conn.Close()

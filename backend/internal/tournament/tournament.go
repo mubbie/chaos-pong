@@ -135,6 +135,35 @@ func (t *Tournament) ReassignHost(oldHostID string) bool {
 	return true
 }
 
+// ReassignHostTo makes the first participant accepted by eligible the host,
+// if oldHostID is still the host. Returns true if reassigned.
+func (t *Tournament) ReassignHostTo(oldHostID string, eligible func(clientID string) bool) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.HostID != oldHostID {
+		return false
+	}
+	for _, p := range t.Participants {
+		if p.ClientID != oldHostID && eligible(p.ClientID) {
+			t.HostID = p.ClientID
+			return true
+		}
+	}
+	return false
+}
+
+// HasParticipantWhere reports whether any participant satisfies cond.
+func (t *Tournament) HasParticipantWhere(cond func(clientID string) bool) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, p := range t.Participants {
+		if cond(p.ClientID) {
+			return true
+		}
+	}
+	return false
+}
+
 // GetParticipantName returns the display name for a participant by ID.
 func (t *Tournament) GetParticipantName(clientID string) string {
 	t.mu.Lock()

@@ -595,6 +595,13 @@ func (r *GameRoom) TogglePause(playerID string) bool {
 	return true
 }
 
+// IsOver reports whether the match has finished or been stopped.
+func (r *GameRoom) IsOver() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.Status == StatusFinished || r.stopped
+}
+
 // IsPaused returns whether the game is currently paused.
 func (r *GameRoom) IsPaused() bool {
 	r.mu.Lock()
@@ -662,4 +669,17 @@ func (s PlayerSide) opposite() PlayerSide {
 		return SideRight
 	}
 	return SideLeft
+}
+
+// ForceFinish sets the score and ends the match on the next tick, as if the
+// final point had just been played. It exists for tests outside this package.
+func (r *GameRoom) ForceFinish(p1Score, p2Score int) {
+	r.mu.Lock()
+	r.Player1.Score, r.Player2.Score = p1Score, p2Score
+	if r.checkWin() {
+		r.stopped = true // stop the loop; finishLocked delivers the end
+		r.finishLocked()
+		return
+	}
+	r.mu.Unlock()
 }

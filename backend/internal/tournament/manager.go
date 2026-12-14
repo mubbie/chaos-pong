@@ -70,3 +70,10 @@ func (m *Manager) generateCode() string {
 		}
 	}
 }
+
+// Count returns the number of tournaments being tracked.
+func (m *Manager) Count() int {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return len(m.tournaments)
+}

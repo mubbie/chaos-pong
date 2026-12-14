@@ -51,11 +51,16 @@ func (h *Hub) Run() {
 	}
 }
 
-// GetClient returns a client by ID, or nil if not found.
+// GetClient returns a connected client by ID, or nil if it is unknown or
+// its connection has already ended.
 func (h *Hub) GetClient(id string) *Client {
 	h.mu.RLock()
-	defer h.mu.RUnlock()
-	return h.clients[id]
+	c := h.clients[id]
+	h.mu.RUnlock()
+	if c == nil || c.isLeaving() {
+		return nil
+	}
+	return c
 }
 
 // ClientCount returns the number of connected clients.
