@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
+	"time"
 
 	"github.com/gorilla/mux"
 	"github.com/mubbie/chaos-pong/backend/internal/config"
@@ -25,6 +27,12 @@ func New(hub *ws.Hub, router ws.MessageRouter, stats StatsProvider, cfg *config.
 	return &http.Server{
 		Addr:    fmt.Sprintf(":%d", cfg.Port),
 		Handler: r,
+		// Without a header deadline a client can hold a connection (and its
+		// goroutine) open forever by sending request headers one byte at a
+		// time. WebSocket connections manage their own deadlines once
+		// upgraded, so no overall read or write timeout is set here.
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 }
 
@@ -34,8 +42,28 @@ func setupRoutes(r *mux.Router, hub *ws.Hub, router ws.MessageRouter, stats Stat
 	r.HandleFunc("/ws", ws.HandleWebSocket(hub, router, cfg.IsOriginAllowed))
 
 	// Serve frontend assets from the configured static directory
-	fileServer := http.FileServer(http.Dir(cfg.StaticDir))
-	r.PathPrefix("/").Handler(fileServer)
+	r.PathPrefix("/").Handler(staticHandler(cfg.StaticDir))
+}
+
+// staticHandler serves the built client. Vite fingerprints everything under
+// /assets/, so those files can be cached for good; other files (index.html,
+// icons) are revalidated so a deploy is picked up on the next load.
+// Directory listings are not served.
+func staticHandler(dir string) http.Handler {
+	files := http.FileServer(http.Dir(dir))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" && strings.HasSuffix(r.URL.Path, "/") {
+			http.NotFound(w, r)
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/assets/") {
+			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		} else {
+			w.Header().Set("Cache-Control", "no-cache")
+		}
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		files.ServeHTTP(w, r)
+	})
 }
 
 func handleHealth(w http.ResponseWriter, r *http.Request) {
