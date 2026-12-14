@@ -203,6 +203,14 @@ startTournamentBtn.addEventListener('click', () => {
   socket.send('start_tournament', {});
 });
 
+// Creating or joining a tournament takes the player out of the match queue,
+// so a search started before that is over once they are back in the lobby.
+function resetQueueControls(): void {
+  joinBtn.disabled = false;
+  queueStatus.textContent = '';
+  queueStatus.style.color = '';
+}
+
 leaveTournamentBtn.addEventListener('click', () => {
   socket.send('leave_tournament', {});
   tournamentLobby.classList.add('hidden');
@@ -210,6 +218,7 @@ leaveTournamentBtn.addEventListener('click', () => {
   lastTournamentState = null;
   continueGate.reset();
   lobby.classList.remove('hidden');
+  resetQueueControls();
 });
 
 // Return to lobby from bracket (both Complete and pending buttons)
@@ -222,6 +231,7 @@ function returnToLobbyFromBracket(): void {
   lastTournamentState = null;
   continueGate.reset();
   lobby.classList.remove('hidden');
+  resetQueueControls();
   socket.send('list_matches', {});
   startMatchListPolling();
 }
@@ -521,6 +531,7 @@ function exitTournamentToLobby(message: string): void {
   gameContainer.classList.add('hidden');
   gameContainer.innerHTML = '';
   lobby.classList.remove('hidden');
+  resetQueueControls();
   lastResult.textContent = message;
   lastResult.style.color = '#f87171';
   setTimeout(() => { lastResult.textContent = ''; lastResult.style.color = ''; }, 4000);
