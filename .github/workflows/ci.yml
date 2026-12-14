@@ -19,6 +19,7 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version-file: backend/go.mod
+          check-latest: true
           cache-dependency-path: backend/go.sum
       - run: go vet ./...
       - run: go test -race -count=1 ./...

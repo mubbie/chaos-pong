@@ -26,7 +26,7 @@ Built with Go (WebSocket game server) and Phaser 3 (TypeScript frontend).
 
 ### Prerequisites
 
-- **Go** 1.25+ ([install](https://go.dev/dl/))
+- **Go** 1.27+ ([install](https://go.dev/dl/))
 - **Node.js** 22.12+ and npm ([install](https://nodejs.org/))
 
 ### Setup

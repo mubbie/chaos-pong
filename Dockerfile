@@ -6,7 +6,9 @@
 #   /app/client/dist/ (Vite-built frontend assets)
 #
 # Build:  docker build -t chaos-pong .
-# Run:    docker run -p 8080:8080 chaos-pong
+# Run:    docker run -p 8080:8080 -e ALLOWED_ORIGINS=http://localhost:8080 chaos-pong
+#         (the image runs with ENV=production, which refuses to start
+#         without an explicit ALLOWED_ORIGINS)
 # Deploy: Push to Render/Railway/Fly and set PORT via env.
 # ============================================================
 

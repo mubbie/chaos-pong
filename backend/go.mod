@@ -1,11 +1,10 @@
 module github.com/mubbie/chaos-pong/backend
 
-go 1.25.0
+go 1.27
 
 require (
 	github.com/google/uuid v1.6.0
 	github.com/gorilla/mux v1.8.1
 	github.com/gorilla/websocket v1.5.3
+	github.com/rivo/uniseg v0.4.7
 )
-
-require github.com/rivo/uniseg v0.4.7
