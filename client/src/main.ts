@@ -6,6 +6,7 @@ import { GameScene, setOnLeaveSpectate, setOnPauseChanged } from './scenes/GameS
 import { GameOverScene, setOnPlayAgain } from './scenes/GameOverScene';
 import type { GameStartPayload, QueueStatusPayload, ErrorPayload, RematchStatusPayload, MatchListPayload, GameEndPayload, TournamentCreatedPayload, TournamentStatePayload, BracketMatchInfo, PrivateLobbyCreatedPayload } from './types/messages';
 import { TournamentState } from './types/messages';
+import { ContinueGate } from './tournament/continueGate';
 
 // DOM elements
 const lobby = document.getElementById('lobby')!;
@@ -69,7 +70,8 @@ let matchListInterval: number | null = null;
 let currentTournamentCode = '';
 let isPaused = false;
 let inPrivateLobby = false;
-let continueSent = false;
+// Host's CONTINUE click, pending until the bracket moves on.
+const continueGate = new ContinueGate();
 let lastTournamentState: TournamentStatePayload | null = null;
 
 // --- Mobile device detection ---
@@ -198,7 +200,7 @@ leaveTournamentBtn.addEventListener('click', () => {
   tournamentLobby.classList.add('hidden');
   currentTournamentCode = '';
   lastTournamentState = null;
-  continueSent = false;
+  continueGate.reset();
   lobby.classList.remove('hidden');
 });
 
@@ -210,7 +212,7 @@ function returnToLobbyFromBracket(): void {
   championCelebration.classList.add('hidden');
   currentTournamentCode = '';
   lastTournamentState = null;
-  continueSent = false;
+  continueGate.reset();
   lobby.classList.remove('hidden');
   socket.send('list_matches', {});
   startMatchListPolling();
@@ -347,7 +349,7 @@ socket.on('game_start', (payload: GameStartPayload) => {
   tournamentLobby.classList.add('hidden');
   privateLobby.classList.add('hidden');
   inPrivateLobby = false;
-  continueSent = false; // Reset so next bracket view shows CONTINUE, not stale STARTING...
+  continueGate.reset(); // Reset so next bracket view shows CONTINUE, not stale STARTING...
   gameContainer.classList.remove('hidden');
   currentRoomId = payload.roomId;
   isSpectating = payload.isSpectator || false;
@@ -497,7 +499,7 @@ socket.on('tournament_cancelled', () => {
   // The server force-stops any active match, so we destroy everything here.
   currentTournamentCode = '';
   lastTournamentState = null;
-  continueSent = false;
+  continueGate.reset();
   // Destroy Phaser if a game is running
   if (phaserGame) {
     phaserGame.destroy(true);
@@ -656,7 +658,7 @@ function updateTournamentUI(payload: TournamentStatePayload): void {
         const isHost = myId === payload.hostId;
         if (isHost) {
           // If we already sent continue, keep showing "STARTING..." to avoid duplicate sends
-          if (continueSent) {
+          if (continueGate.pending(payload)) {
             bracketContinue.innerHTML = `
               <button class="bg-gradient-to-r from-[#00f5ff] to-[#00c8ff] text-black font-bold px-8 py-3 rounded-lg text-lg opacity-50 pointer-events-none cursor-not-allowed tracking-wider">
                 STARTING...
@@ -671,7 +673,7 @@ function updateTournamentUI(payload: TournamentStatePayload): void {
             const continueBtn = document.getElementById('bracket-continue-btn')!;
             continueBtn.addEventListener('click', () => {
               socket.send('continue_tournament', {});
-              continueSent = true;
+              continueGate.markSent(payload);
               continueBtn.textContent = 'STARTING...';
               continueBtn.classList.add('opacity-50', 'pointer-events-none');
             });
@@ -683,7 +685,7 @@ function updateTournamentUI(payload: TournamentStatePayload): void {
         }
       } else {
         // Match started or state advanced — reset the flag
-        continueSent = false;
+        continueGate.reset();
 
         // Check if there's an active match and we're NOT one of the players in it
         const myId = SocketManager.getInstance().myId;
@@ -1036,7 +1038,7 @@ socket.on('_reconnected', () => {
   isSpectating = false;
   currentTournamentCode = '';
   lastTournamentState = null;
-  continueSent = false;
+  continueGate.reset();
   inPrivateLobby = false;
   tournamentBracket.classList.add('hidden');
   tournamentLobby.classList.add('hidden');
