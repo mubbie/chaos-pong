@@ -1,5 +1,6 @@
 import Phaser from 'phaser';
 import { SocketManager } from './network/socket';
+import { createStatsPoller } from './network/stats';
 import { SynthAudio } from './audio/SynthAudio';
 import { GameScene, setOnLeaveSpectate, setOnPauseChanged } from './scenes/GameScene';
 import { GameOverScene, setOnPlayAgain } from './scenes/GameOverScene';
@@ -1047,20 +1048,24 @@ socket.on('_reconnect_failed', () => {
 });
 
 // --- Live stats (players online, games, queue) ---
-// The server renders the line as a small HTML fragment of numbers.
+// The server renders the line as a small HTML fragment of numbers. It is only
+// polled while the lobby is on screen in a visible tab.
 const liveStats = document.getElementById('live-stats');
-async function refreshLiveStats(): Promise<void> {
-  if (!liveStats || document.hidden) return;
-  try {
-    const res = await fetch('/api/stats');
-    if (res.ok) liveStats.innerHTML = await res.text();
-  } catch {
-    // Offline or restarting; keep the last value and try again later.
-  }
-}
+const refreshLiveStats = createStatsPoller({
+  fetchStats: async () => {
+    // A request that hangs must not stop later polls.
+    const signal = typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(4000) : undefined;
+    const res = await fetch('/api/stats', { signal });
+    return res.ok ? res.text() : null;
+  },
+  shouldPoll: () => !!liveStats && !document.hidden && !lobby.classList.contains('hidden'),
+  render: (html) => { liveStats!.innerHTML = html; },
+});
 refreshLiveStats();
 window.setInterval(refreshLiveStats, 5000);
 document.addEventListener('visibilitychange', refreshLiveStats);
+// Refresh as soon as the lobby comes back instead of up to 5 s later.
+new MutationObserver(refreshLiveStats).observe(lobby, { attributes: true, attributeFilter: ['class'] });
 
 // --- Touch device: toggle control info panels ---
 if (isMobileDevice) {
