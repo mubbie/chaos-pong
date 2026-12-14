@@ -213,3 +213,51 @@ func TestHealthyReportsWedgedLobby(t *testing.T) {
 		t.Fatal("leaked spectator read lock reported healthy")
 	}
 }
+
+// A tournament player who was watching another match while waiting stops
+// watching it when their own match starts; that match ending must not send
+// them its game_end in the middle of their game.
+func TestTournamentPlayerStopsSpectatingWhenTheirMatchStarts(t *testing.T) {
+	h := newHarness(t)
+	_, _, _, _, otherRoom := startedMatch(h)
+	code, conns, ids := startedTournament(h)
+	tour := h.manager.tournamentMgr.Get(code)
+	p1, _, _ := tour.GetCurrentMatch()
+	p := 0
+	for ids[p] != p1.ClientID {
+		p++
+	}
+	h.send(conns[p], "spectate_match", spectateMatchPayload{RoomID: otherRoom})
+	h.read(conns[p], "game_start", nil)
+
+	h.send(conns[0], "continue_tournament", nil)
+	eventually(t, "tournament match did not start", func() bool { return tour.GetActiveRoomID() != "" })
+	matchRoom := tour.GetActiveRoomID()
+	for {
+		var start gameStartPayload
+		h.read(conns[p], "game_start", &start)
+		if start.RoomID == matchRoom {
+			break
+		}
+	}
+	if n := h.manager.spectatorCount(otherRoom); n != 0 {
+		t.Fatalf("player still listed as one of %d spectators of the other match", n)
+	}
+
+	h.manager.GetRoom(otherRoom).ForceFinish(5, 0)
+	eventually(t, "other room not removed", func() bool { return h.manager.GetRoom(otherRoom) == nil })
+	conns[p].SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+	for {
+		var env ws.Envelope
+		if err := conns[p].ReadJSON(&env); err != nil {
+			break
+		}
+		var end gameEndPayload
+		if env.Type == "game_end" && json.Unmarshal(env.Payload, &end) == nil && end.RoomID == otherRoom {
+			t.Fatal("tournament player got the other match's game_end")
+		}
+	}
+	if got := h.hub.GetClient(ids[p]).GetRoomID(); got != matchRoom {
+		t.Fatalf("player's room is %q, want %q", got, matchRoom)
+	}
+}

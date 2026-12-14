@@ -724,6 +724,15 @@ func (m *Manager) handleLeaveSpectate(client *ws.Client) {
 	log.Printf("[manager] %s left spectating room %s", client.ID, actualRoomID)
 }
 
+// stopSpectating takes a client off the spectator list of the match it is
+// watching, if any, and clears its room. Callers hold lobbyMu.
+func (m *Manager) stopSpectating(c *ws.Client) {
+	if old := c.GetRoomID(); strings.HasPrefix(old, "spec:") {
+		m.removeSpectator(strings.TrimPrefix(old, "spec:"), c.ID)
+		c.ClearRoomID(old)
+	}
+}
+
 func (m *Manager) handleSpectatorReaction(client *ws.Client, payload json.RawMessage) {
 	roomID := client.GetRoomID()
 	if roomID == "" || !strings.HasPrefix(roomID, "spec:") {
@@ -1035,6 +1044,10 @@ func (m *Manager) createTournamentRoom(t *tournament.Tournament, p1, p2 tourname
 
 	m.addRoom(roomID, room)
 
+	// Waiting tournament players may watch other matches; the two about to
+	// play must stop, or that match's end would tear down this one.
+	m.stopSpectating(c1)
+	m.stopSpectating(c2)
 	c1.SetRoomID(roomID)
 	c2.SetRoomID(roomID)
 
@@ -1063,9 +1076,7 @@ func (m *Manager) createTournamentRoom(t *tournament.Tournament, p1, p2 tourname
 		}
 		// A waiting player may be watching another match; stop that first,
 		// or its end would pull them out of this one.
-		if old := wc.GetRoomID(); strings.HasPrefix(old, "spec:") {
-			m.removeSpectator(strings.TrimPrefix(old, "spec:"), wc.ID)
-		}
+		m.stopSpectating(wc)
 		m.addSpectator(roomID, wc)
 		wc.SetRoomID("spec:" + roomID)
 
@@ -1693,6 +1704,11 @@ func (m *Manager) startRoom(c1, c2 *ws.Client, name1, name2 string, scoreToWin i
 
 	m.addRoom(roomID, room)
 
+	// The queue, private lobbies and rematches only take players who are
+	// not watching a match, but a player must never be left on a
+	// spectator list once they are playing.
+	m.stopSpectating(c1)
+	m.stopSpectating(c2)
 	c1.SetRoomID(roomID)
 	c2.SetRoomID(roomID)
 
