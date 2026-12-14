@@ -1,6 +1,7 @@
 import Phaser from 'phaser';
 import type { GameEndPayload, MatchStatsPayload, RematchStatusPayload, PlayerInfo } from '../types/messages';
 import { SocketManager } from '../network/socket';
+import { spectatorEndText } from './endText';
 
 interface GameOverData extends GameEndPayload {
   myId: string;
@@ -76,8 +77,9 @@ export class GameOverScene extends Phaser.Scene {
     // --- Result headline — scale in from 0 ---
     let headlineText: string;
     let headlineColor: string;
+    const spectatorText = spectatorEndText(this.result);
     if (isSpectator) {
-      headlineText = `${this.result.winnerName} WINS!`;
+      headlineText = spectatorText.headline;
       headlineColor = '#facc15'; // gold
     } else {
       headlineText = isWinner ? 'YOU WIN!' : 'YOU LOSE';
@@ -101,13 +103,16 @@ export class GameOverScene extends Phaser.Scene {
 
     // --- Subtitle: winner name — slide in from left ---
     let subtitleBottomY = cardY + 80;
-    if (!isSpectator) {
-      const subtitleText = this.result.isForfeit
+    const subtitleText = isSpectator
+      ? spectatorText.subtitle
+      : this.result.isForfeit
         ? 'Won by forfeit'
         : `${this.result.winnerName} wins`;
+    if (subtitleText) {
       const winnerText = this.add.text(-200, cardY + 85,
         subtitleText, {
-        fontSize: '18px',
+        // A spectator's subtitle names a player, so it can be longer.
+        fontSize: isSpectator ? '14px' : '18px',
         color: '#6b7280',
         fontFamily: 'monospace',
       }).setOrigin(0.5);

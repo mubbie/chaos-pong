@@ -1,6 +1,7 @@
 import Phaser from 'phaser';
 import { SocketManager } from '../network/socket';
 import { SynthAudio } from '../audio/SynthAudio';
+import { showsForfeitWin } from './endText';
 import type { GameStartPayload, GameStatePayload, GameEndPayload, PowerUpFieldState, TauntBroadcastPayload, SpectatorReactionBroadcast } from '../types/messages';
 import { GameStatus, PowerUpType, POWERUP_NAMES, POWERUP_COLORS, TAUNT_EMOJIS, REACTION_EMOJIS } from '../types/messages';
 
@@ -2003,7 +2004,7 @@ export class GameScene extends Phaser.Scene {
       opponent: this.gameData.opponent,
     };
 
-    if (data.isForfeit) {
+    if (showsForfeitWin(data)) {
       // Show in-game forfeit overlay before transitioning to game-over screen
       this.showForfeitOverlay();
       this.time.delayedCall(2000, () => {

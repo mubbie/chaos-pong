@@ -95,3 +95,25 @@ func TestFinishRoomIsIdempotent(t *testing.T) {
 		}
 	}
 }
+
+// Spectators of a forfeited match are told who left and who won, not the
+// winning player's "you win by forfeit".
+func TestSpectatorOfForfeitIsNotToldTheyWon(t *testing.T) {
+	h := newHarness(t)
+	a, b, _, _, roomID := startedMatch(h)
+	spec, _ := h.connect()
+	h.send(spec, "spectate_match", spectateMatchPayload{RoomID: roomID})
+	h.read(spec, "game_start", nil)
+
+	h.send(a, "leave_match", nil)
+	var got gameEndPayload
+	h.read(spec, "game_end", &got)
+	if !got.IsSpectator || got.IsForfeit || got.LeaverName != "A" || got.WinnerName != "B" {
+		t.Fatalf("spectator got %+v, want a spectator end naming A as leaver and B as winner", got)
+	}
+	var won gameEndPayload
+	h.read(b, "game_end", &won)
+	if !won.IsForfeit || won.IsSpectator || won.LeaverName != "" {
+		t.Fatalf("winner got %+v, want a forfeit win", won)
+	}
+}

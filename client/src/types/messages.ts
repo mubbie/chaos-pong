@@ -101,7 +101,10 @@ export interface GameEndPayload {
   roomId: string;
   stats?: MatchStatsPayload;
   isSpectator?: boolean;
+  /** Sent to the player who won because the other one left. */
   isForfeit?: boolean;
+  /** Sent to spectators of a forfeited match: the player who left. */
+  leaverName?: string;
 }
 
 export interface MatchStatsPayload {

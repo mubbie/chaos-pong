@@ -227,6 +227,9 @@ type gameEndPayload struct {
 	Stats       *game.MatchStats `json:"stats,omitempty"`
 	IsSpectator bool             `json:"isSpectator,omitempty"`
 	IsForfeit   bool             `json:"isForfeit,omitempty"`
+	// LeaverName is set for spectators of a forfeited match: the player
+	// who left. IsForfeit is only sent to the player who won by it.
+	LeaverName string `json:"leaverName,omitempty"`
 }
 
 type finalScore struct {
@@ -1719,13 +1722,16 @@ func (m *Manager) startRoom(c1, c2 *ws.Client, name1, name2 string, scoreToWin i
 // before telling them the result, so a request they send in reply (such as
 // join_queue) is not refused as coming from someone still in a game.
 // players receive payload; spectators receive a copy marked IsSpectator,
-// with the match stats when withStats is set. Callers hold lobbyMu.
+// with the match stats when withStats is set. For a forfeit, spectators are
+// told who left instead of being sent IsForfeit, which means "you won
+// because your opponent left". Callers hold lobbyMu.
 //
 // Only the first call for a room does anything; it reports whether this
 // call was that one, so a forfeit and the room's own end-of-match callback
 // never both report the end.
 func (m *Manager) finishRoom(roomID string, players []*ws.Client, payload gameEndPayload, withStats bool) bool {
-	if m.takeRoom(roomID) == nil {
+	room := m.takeRoom(roomID)
+	if room == nil {
 		return false
 	}
 	for _, c := range players {
@@ -1742,6 +1748,15 @@ func (m *Manager) finishRoom(roomID string, players []*ws.Client, payload gameEn
 	}
 	specPayload := payload
 	specPayload.IsSpectator = true
+	specPayload.IsForfeit = false
+	if payload.IsForfeit && payload.WinnerID != "" {
+		p1ID, _ := room.GetPlayerIDs()
+		p1Name, p2Name, _, _ := room.GetMatchInfo()
+		specPayload.LeaverName = p1Name
+		if payload.WinnerID == p1ID {
+			specPayload.LeaverName = p2Name
+		}
+	}
 	if !withStats {
 		specPayload.Stats = nil
 	}
