@@ -15,8 +15,8 @@ func TestCleanName(t *testing.T) {
 	for in, want := range map[string]string{
 		"  Sam  ":                         "Sam",
 		"Sam\n[manager] forged log line":  "Sam[manager] for",
-		"a‮evil":                          "aevil",
-		"zero​width":                      "zerowidth",
+		"a\u202eevil":                     "aevil",
+		"zero\u200bwidth":                 "zerowidth",
 		strings.Repeat("é", 40):           strings.Repeat("é", 16),
 		"\t\r\n":                          "",
 		"日本語の名前":                          "日本語の名前",
@@ -34,13 +34,13 @@ func TestCleanName(t *testing.T) {
 // a reader sees as one character.
 func TestCleanNameKeepsGraphemes(t *testing.T) {
 	keep := []string{
-		"👨‍👩‍👧 family",
-		"👩‍💻 dev",
-		"🏳️‍🌈",
+		"👨\u200d👩\u200d👧 family",
+		"👩\u200d💻 dev",
+		"🏳️\u200d🌈",
 		"👍🏽 ok",
 		"🇳🇬🇬🇧",
-		"می‌خواهم", // Persian with a zero-width non-joiner
-		"क्‍ष",     // Devanagari with a zero-width joiner
+		"می\u200cخواهم", // Persian with a zero-width non-joiner
+		"क्\u200dष",     // Devanagari with a zero-width joiner
 		"Zoë",
 		"Zoe\u0308", // e + combining diaeresis
 	}
@@ -52,12 +52,12 @@ func TestCleanNameKeepsGraphemes(t *testing.T) {
 
 	for in, want := range map[string]string{
 		// Cut at 16 characters, not 16 code points.
-		strings.Repeat("🇳🇬", 20):      strings.Repeat("🇳🇬", 16),
-		strings.Repeat("👍🏽", 20):      strings.Repeat("👍🏽", 16),
-		strings.Repeat("e\u0301", 20): strings.Repeat("e\u0301", 16),
-		"abcdefghijklmno👨‍👩‍👧":        "abcdefghijklmno👨‍👩‍👧",
+		strings.Repeat("🇳🇬", 20):         strings.Repeat("🇳🇬", 16),
+		strings.Repeat("👍🏽", 20):         strings.Repeat("👍🏽", 16),
+		strings.Repeat("e\u0301", 20):    strings.Repeat("e\u0301", 16),
+		"abcdefghijklmno👨\u200d👩\u200d👧": "abcdefghijklmno👨\u200d👩\u200d👧",
 		// Long joined sequences stop at the byte cap, between characters.
-		strings.Repeat("👨🏻‍👩🏻‍👧🏻‍👦🏻", 5): strings.Repeat("👨🏻‍👩🏻‍👧🏻‍👦🏻", 3),
+		strings.Repeat("👨🏻\u200d👩🏻\u200d👧🏻\u200d👦🏻", 5): strings.Repeat("👨🏻\u200d👩🏻\u200d👧🏻\u200d👦🏻", 3),
 		// Joiners only between two characters.
 		"\u200dSam\u200d":     "Sam",
 		"Sam\u200d \u200dLee": "Sam Lee",
@@ -85,7 +85,7 @@ func TestCleanNameAcceptsWhatTheClientAllows(t *testing.T) {
 		strings.Repeat("W", 16),
 		strings.Repeat("😀", 8),
 		strings.Repeat("語", 16),
-		"👨‍👩‍👧‍👦abcde",
+		"👨\u200d👩\u200d👧\u200d👦abcde",
 	} {
 		if n := len(utf16.Encode([]rune(in))); n > 16 {
 			t.Fatalf("test input %q is %d UTF-16 units", in, n)
@@ -97,7 +97,7 @@ func TestCleanNameAcceptsWhatTheClientAllows(t *testing.T) {
 }
 
 func FuzzCleanName(f *testing.F) {
-	for _, s := range []string{"Sam", "👨‍👩‍👧", "a\u200d", "\u200b   x", "🇳🇬🇳", "e\u0301\u0301\u0301", "\xff\xfe"} {
+	for _, s := range []string{"Sam", "👨\u200d👩\u200d👧", "a\u200d", "\u200b   x", "🇳🇬🇳", "e\u0301\u0301\u0301", "\xff\xfe"} {
 		f.Add(s)
 	}
 	f.Fuzz(func(t *testing.T, in string) {
@@ -149,7 +149,7 @@ func TestHostileNameIsCleanedBeforeBroadcast(t *testing.T) {
 func TestBlankQueueNameRejected(t *testing.T) {
 	h := newHarness(t)
 	a, _ := h.connect()
-	h.send(a, "join_queue", joinQueuePayload{Name: "​ \n"})
+	h.send(a, "join_queue", joinQueuePayload{Name: "\u200b \n"})
 	var e errorPayload
 	h.read(a, "error", &e)
 	if e.Code != "INVALID_PAYLOAD" || h.manager.QueueSize() != 0 {
