@@ -5,8 +5,11 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/gorilla/mux"
 	"github.com/mubbie/chaos-pong/backend/internal/config"
 )
 
@@ -37,5 +40,73 @@ func TestStaticHandler(t *testing.T) {
 	}
 	if rec := get("/assets/"); rec.Code != http.StatusNotFound {
 		t.Fatalf("directory listing served: %d %s", rec.Code, rec.Body)
+	}
+}
+
+// After a rollback the older index.html has an older modification time, so
+// revalidating by date would keep a newer cached page whose asset hashes no
+// longer exist. Revalidation is by content instead.
+func TestIndexRevalidatesByContent(t *testing.T) {
+	newer, older := t.TempDir(), t.TempDir()
+	os.WriteFile(filepath.Join(newer, "index.html"), []byte(`<script src="/assets/index-new.js">`), 0o644)
+	os.WriteFile(filepath.Join(older, "index.html"), []byte(`<script src="/assets/index-old.js">`), 0o644)
+	past := time.Now().Add(-24 * time.Hour)
+	os.Chtimes(filepath.Join(older, "index.html"), past, past)
+
+	rec := httptest.NewRecorder()
+	staticHandler(newer).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	etag := rec.Header().Get("ETag")
+	if rec.Code != 200 || etag == "" || rec.Header().Get("Last-Modified") != "" {
+		t.Fatalf("index: %d etag=%q last-modified=%q", rec.Code, etag, rec.Header().Get("Last-Modified"))
+	}
+
+	// Same content: not modified.
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.Header.Set("If-None-Match", etag)
+	rec = httptest.NewRecorder()
+	staticHandler(newer).ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotModified {
+		t.Fatalf("unchanged index: %d", rec.Code)
+	}
+
+	// Rolled back: the browser's copy is newer by date but different.
+	req = httptest.NewRequest(http.MethodGet, "/", nil)
+	req.Header.Set("If-None-Match", etag)
+	req.Header.Set("If-Modified-Since", time.Now().UTC().Format(http.TimeFormat))
+	rec = httptest.NewRecorder()
+	staticHandler(older).ServeHTTP(rec, req)
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "index-old.js") {
+		t.Fatalf("rolled-back index not served: %d %s", rec.Code, rec.Body)
+	}
+}
+
+type fakeStats struct{ healthy bool }
+
+func (fakeStats) ClientCount() int             { return 1 }
+func (fakeStats) ActiveRoomCount() int         { return 1 }
+func (fakeStats) QueueSize() int               { return 0 }
+func (f fakeStats) Healthy(time.Duration) bool { return f.healthy }
+
+func TestHealthReflectsLobby(t *testing.T) {
+	for _, healthy := range []bool{true, false} {
+		r := mux.NewRouter()
+		setupRoutes(r, nil, nil, fakeStats{healthy}, &config.Config{StaticDir: t.TempDir()})
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/health", nil))
+		want := http.StatusOK
+		if !healthy {
+			want = http.StatusServiceUnavailable
+		}
+		if rec.Code != want {
+			t.Fatalf("healthy=%v: status %d", healthy, rec.Code)
+		}
+	}
+}
+
+func TestStatsAreNotCached(t *testing.T) {
+	rec := httptest.NewRecorder()
+	handleStats(fakeStats{true})(rec, httptest.NewRequest(http.MethodGet, "/api/stats", nil))
+	if rec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("stats Cache-Control %q", rec.Header().Get("Cache-Control"))
 	}
 }
