@@ -104,8 +104,7 @@ func TestSteadyClientIsNotDisconnected(t *testing.T) {
 func TestHandlerPanicClosesOnlyThatConnection(t *testing.T) {
 	router := &stubRouter{onMessage: func(c *Client, env Envelope) {
 		if env.Type == "boom" {
-			var m map[string]int
-			m["x"]++ // nil map write
+			panic("handler bug")
 		}
 		c.SendMessage("ok", nil)
 	}}
