@@ -351,7 +351,8 @@ type liveness struct {
 // one. Callers only wait for that probe: the lobby is reported unhealthy
 // when it has not finished within timeout of starting. A result is reused
 // for healthCacheTTL, so requests to the health endpoint, which anyone can
-// send, do not keep taking the lobby's locks.
+// send, do not keep taking the lobby's locks. A probe that finishes records
+// its success itself, so a lobby that recovers is reported healthy at once.
 func (m *Manager) Healthy(timeout time.Duration) bool {
 	l := &m.health
 	l.mu.Lock()
@@ -367,12 +368,16 @@ func (m *Manager) Healthy(timeout time.Duration) bool {
 	done, deadline := l.probe, l.started.Add(timeout)
 	l.mu.Unlock()
 
-	healthy := finishedBy(done, deadline)
-
+	if finishedBy(done, deadline) {
+		return true
+	}
 	l.mu.Lock()
-	l.healthy, l.checkedAt = healthy, time.Now()
+	// Unless the probe has finished in the meantime and recorded success.
+	if l.probe == done {
+		l.healthy, l.checkedAt = false, time.Now()
+	}
 	l.mu.Unlock()
-	return healthy
+	return false
 }
 
 // finishedBy waits until done is closed or deadline passes, and reports
@@ -394,7 +399,8 @@ func finishedBy(done <-chan struct{}, deadline time.Time) bool {
 }
 
 // probeLocks takes and releases every lobby lock, one at a time so it can
-// never take part in a deadlock, then closes done.
+// never take part in a deadlock, records the lobby as healthy, then closes
+// done.
 func (m *Manager) probeLocks(done chan struct{}) {
 	m.hook("health:probe")
 	for _, l := range []sync.Locker{&m.lobbyMu, &m.mu, &m.specMu, &m.rematchMu, &m.privateMu, &m.tauntMu} {
@@ -404,6 +410,7 @@ func (m *Manager) probeLocks(done chan struct{}) {
 	}
 	m.health.mu.Lock()
 	m.health.probe = nil
+	m.health.healthy, m.health.checkedAt = true, time.Now()
 	m.health.mu.Unlock()
 	close(done)
 }

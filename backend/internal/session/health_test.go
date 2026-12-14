@@ -114,3 +114,54 @@ func TestHealthyCachesResult(t *testing.T) {
 		t.Fatalf("%d probes started within the cache period", n)
 	}
 }
+
+// Many requests arriving at once with nothing cached share one probe, even
+// those that arrive after it has finished but before the others return.
+func TestHealthyBurstStartsOneProbe(t *testing.T) {
+	for round := 0; round < 20; round++ {
+		h := newHarness(t)
+		var probes atomic.Int32
+		h.manager.testHook = func(point string) {
+			if point == "health:probe" {
+				probes.Add(1)
+			}
+		}
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for i := 0; i < 50; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				if !h.manager.Healthy(time.Second) {
+					t.Error("idle manager reported unhealthy")
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+		if n := probes.Load(); n != 1 {
+			t.Fatalf("round %d: a burst of 50 checks started %d probes", round, n)
+		}
+	}
+}
+
+// Once a stuck lock is released, the next check says so, rather than
+// repeating the cached failure until it expires.
+func TestHealthyRecoversAtOnce(t *testing.T) {
+	h := newHarness(t)
+	h.manager.healthCacheTTL = time.Hour
+	h.manager.lobbyMu.Lock()
+	if h.manager.Healthy(20 * time.Millisecond) {
+		t.Fatal("wedged lobby reported healthy")
+	}
+	h.manager.lobbyMu.Unlock()
+	eventually(t, "probe did not finish", func() bool {
+		h.manager.health.mu.Lock()
+		defer h.manager.health.mu.Unlock()
+		return h.manager.health.probe == nil
+	})
+	if !h.manager.Healthy(time.Second) {
+		t.Fatal("still unhealthy after the stuck lock was released")
+	}
+}
