@@ -80,9 +80,11 @@ func staticHandler(dir string) http.Handler {
 			return
 		}
 		w.Header().Set("X-Content-Type-Options", "nosniff")
-		if strings.HasPrefix(r.URL.Path, "/assets/") {
+		if strings.HasPrefix(r.URL.Path, "/assets/") && isFile(dir, r.URL.Path) {
 			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 		} else {
+			// Including missing assets: a page from another build may ask
+			// for a file that a later deploy provides.
 			w.Header().Set("Cache-Control", "no-cache")
 		}
 		if r.URL.Path == "/" {
@@ -97,6 +99,17 @@ func staticHandler(dir string) http.Handler {
 		}
 		files.ServeHTTP(w, r)
 	})
+}
+
+// isFile reports whether the URL path names a regular file under dir.
+func isFile(dir, urlPath string) bool {
+	f, err := http.Dir(dir).Open(urlPath)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	return err == nil && info.Mode().IsRegular()
 }
 
 // handleHealth reports 503 when the lobby is stuck, so the platform restarts

@@ -41,6 +41,17 @@ func TestStaticHandler(t *testing.T) {
 	if rec := get("/assets/"); rec.Code != http.StatusNotFound {
 		t.Fatalf("directory listing served: %d %s", rec.Code, rec.Body)
 	}
+	// A missing asset (a stale page asking for an old build's file) must
+	// not be cached for a year: the file may exist after the next deploy.
+	// net/http drops Cache-Control from its own error replies only by
+	// default; this setting turns that off.
+	t.Setenv("GODEBUG", "httpservecontentkeepheaders=1")
+	if rec := get("/assets/index-old999.js"); rec.Code != http.StatusNotFound || strings.Contains(rec.Header().Get("Cache-Control"), "immutable") {
+		t.Fatalf("missing asset: %d %q", rec.Code, rec.Header().Get("Cache-Control"))
+	}
+	if rec := get("/assets"); strings.Contains(rec.Header().Get("Cache-Control"), "immutable") {
+		t.Fatalf("assets directory: %d %q", rec.Code, rec.Header().Get("Cache-Control"))
+	}
 }
 
 // After a rollback the older index.html has an older modification time, so
