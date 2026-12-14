@@ -407,27 +407,34 @@ func (r *GameRoom) hasMultiBallEffect() bool {
 	return false
 }
 
+// wire rounds a coordinate or velocity to 1/100 px for the state frame.
+// Full float64 precision (e.g. 254.50002001999786) roughly doubles the
+// size of every number for no visible difference on the client.
+func wire(v float64) float64 {
+	return math.Round(v*100) / 100
+}
+
 // buildState constructs the GameState snapshot for broadcasting.
 func (r *GameRoom) buildState() GameState {
 	state := GameState{
 		Ball: BallState{
-			X:    r.Ball.X,
-			Y:    r.Ball.Y,
-			VX:   r.Ball.VX,
-			VY:   r.Ball.VY,
+			X:    wire(r.Ball.X),
+			Y:    wire(r.Ball.Y),
+			VX:   wire(r.Ball.VX),
+			VY:   wire(r.Ball.VY),
 			Size: r.Ball.Size,
 		},
 		Player1: PlayerState{
 			ID:           r.Player1.ID,
 			Name:         r.Player1.Name,
-			PaddleY:      r.Player1.Paddle.Y,
+			PaddleY:      wire(r.Player1.Paddle.Y),
 			PaddleHeight: r.Player1.Paddle.Height,
 			Score:        r.Player1.Score,
 		},
 		Player2: PlayerState{
 			ID:           r.Player2.ID,
 			Name:         r.Player2.Name,
-			PaddleY:      r.Player2.Paddle.Y,
+			PaddleY:      wire(r.Player2.Paddle.Y),
 			PaddleHeight: r.Player2.Paddle.Height,
 			Score:        r.Player2.Score,
 		},
@@ -458,8 +465,8 @@ func (r *GameRoom) buildState() GameState {
 	if r.PowerUps.Spawned != nil && r.PowerUps.Spawned.Active {
 		state.PowerUp = &PowerUpFieldState{
 			Type: int(r.PowerUps.Spawned.Type),
-			X:    r.PowerUps.Spawned.X,
-			Y:    r.PowerUps.Spawned.Y,
+			X:    wire(r.PowerUps.Spawned.X),
+			Y:    wire(r.PowerUps.Spawned.Y),
 		}
 	}
 
@@ -492,10 +499,10 @@ func (r *GameRoom) buildState() GameState {
 	// Extra balls
 	for _, eb := range r.ExtraBalls {
 		state.ExtraBalls = append(state.ExtraBalls, BallState{
-			X:    eb.X,
-			Y:    eb.Y,
-			VX:   eb.VX,
-			VY:   eb.VY,
+			X:    wire(eb.X),
+			Y:    wire(eb.Y),
+			VX:   wire(eb.VX),
+			VY:   wire(eb.VY),
 			Size: eb.Size,
 		})
 	}
