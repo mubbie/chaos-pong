@@ -3,16 +3,18 @@ package session
 import (
 	"encoding/json"
 	"log"
-	"math/rand"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/mubbie/chaos-pong/backend/internal/game"
 	"github.com/mubbie/chaos-pong/backend/internal/matchmaking"
 	"github.com/mubbie/chaos-pong/backend/internal/tournament"
 	"github.com/mubbie/chaos-pong/backend/internal/ws"
+	"github.com/rivo/uniseg"
 )
 
 // Manager tracks all active game rooms and coordinates lifecycle.
@@ -36,6 +38,176 @@ type Manager struct {
 
 	privateLobbies map[string]*PrivateLobby // code → lobby
 	privateMu      sync.Mutex
+
+	// lobbyMu serializes everything that moves a player between the queue,
+	// lobbies, tournaments and rooms, plus disconnect cleanup. Without it a
+	// player could be matched while a second join_queue re-enqueued them,
+	// or a match could start with a client whose connection had just ended.
+	lobbyMu sync.Mutex
+
+	// testHook, when set, is called at named points where concurrent
+	// requests used to interleave badly, so tests can widen those windows.
+	testHook func(point string)
+
+	// health is the state of the liveness probe behind Healthy, and
+	// healthCacheTTL how long one result is reused.
+	health         liveness
+	healthCacheTTL time.Duration
+}
+
+func (m *Manager) hook(point string) {
+	if m.testHook != nil {
+		m.testHook(point)
+	}
+}
+
+// lobbyMessages change which queue, lobby, tournament or room a player is in.
+var lobbyMessages = map[string]bool{
+	"join_queue":          true,
+	"leave_queue":         true,
+	"rematch_request":     true,
+	"spectate_match":      true,
+	"leave_spectate":      true,
+	"create_tournament":   true,
+	"join_tournament":     true,
+	"start_tournament":    true,
+	"continue_tournament": true,
+	"leave_tournament":    true,
+	"leave_match":         true,
+	"create_private":      true,
+	"join_private":        true,
+	"leave_private":       true,
+}
+
+// Display names are capped at 16 characters as a reader sees them (grapheme
+// clusters, so a flag or a joined emoji counts once and is never cut in
+// half) and at 128 bytes, which bounds a name made of long joined emoji.
+// Anything the client's name field accepts (maxlength 16, counted in UTF-16
+// code units, so at most 48 bytes) fits within both.
+const (
+	maxNameGraphemes = 16
+	maxNameBytes     = 128
+	// maxMarkRun caps a run of combining marks on one character. Real text
+	// stacks a few; dozens ("zalgo" text) spill over neighbouring lines.
+	// The client field allows at most 15 after one base character.
+	maxMarkRun = 16
+)
+
+const (
+	zwnj = '\u200c' // zero-width non-joiner
+	zwj  = '\u200d' // zero-width joiner
+)
+
+func isJoiner(r rune) bool { return r == zwj || r == zwnj }
+
+// dropRune reports whether r is removed from names: control characters,
+// line and paragraph separators, and invisible formatting characters (bidi
+// overrides, zero-width spaces, tag characters) apart from the joiners,
+// plus the Hangul fillers that render as blank.
+func dropRune(r rune) bool {
+	switch {
+	case r == utf8.RuneError, unicode.IsControl(r), unicode.In(r, unicode.Zl, unicode.Zp):
+		return true
+	case unicode.Is(unicode.Cf, r):
+		return !isJoiner(r)
+	}
+	switch r {
+	case '\u115f', '\u1160', '\u3164', '\uffa0':
+		return true
+	}
+	return false
+}
+
+func isMark(r rune) bool { return unicode.In(r, unicode.Mn, unicode.Me) }
+
+// isVisible reports whether r shows up on its own: a letter, digit,
+// punctuation or symbol that is not one of the characters that render as
+// blank (Hangul fillers, the Khmer inherent vowels, the braille blank).
+func isVisible(r rune) bool {
+	return unicode.In(r, unicode.L, unicode.N, unicode.P, unicode.S) &&
+		!unicode.Is(unicode.Other_Default_Ignorable_Code_Point, r) && r != '\u2800'
+}
+
+func hasVisible(s string) bool {
+	return strings.IndexFunc(s, isVisible) >= 0
+}
+
+// cleanName trims a display name, drops characters that could forge log
+// lines, reorder text or hide it, and caps its length. Names are echoed to
+// other players and included in every game_state frame. A name with
+// nothing visible left in it comes back empty.
+func cleanName(name string) string {
+	var kept []rune
+	marks := 0
+	for _, r := range name {
+		if dropRune(r) {
+			continue
+		}
+		// Joiners do not end a run of marks: they can sit between marks
+		// and are dropped below when nothing visible surrounds them, which
+		// would join the runs on either side.
+		if isMark(r) {
+			if marks++; marks > maxMarkRun {
+				continue
+			}
+		} else if !isJoiner(r) {
+			marks = 0
+		}
+		kept = append(kept, r)
+	}
+	// A zero-width joiner or non-joiner only means something between two
+	// visible characters (emoji sequences, Persian and Indic scripts).
+	visible := func(i int) bool {
+		return i >= 0 && i < len(kept) && !isJoiner(kept[i]) && !unicode.IsSpace(kept[i])
+	}
+	var b strings.Builder
+	for i, r := range kept {
+		if isJoiner(r) && (!visible(i-1) || !visible(i+1)) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+
+	trimmed := strings.TrimSpace(b.String())
+	rest, end, state := trimmed, 0, -1
+	for n := 0; n < maxNameGraphemes && rest != ""; n++ {
+		var cluster string
+		cluster, rest, _, state = uniseg.FirstGraphemeClusterInString(rest, state)
+		if end+len(cluster) > maxNameBytes {
+			if end == 0 {
+				// The first character alone is over the cap (a long
+				// joined emoji sequence or jamo run): cut it between
+				// code points rather than return nothing.
+				for _, r := range cluster {
+					if end+utf8.RuneLen(r) > maxNameBytes {
+						break
+					}
+					end += utf8.RuneLen(r)
+				}
+			}
+			break
+		}
+		end += len(cluster)
+	}
+	cut := strings.TrimRightFunc(trimmed[:end], func(r rune) bool { return unicode.IsSpace(r) || isJoiner(r) })
+	if !hasVisible(cut) {
+		return ""
+	}
+	return cut
+}
+
+// applyName sets the client's name from a request, keeping its current
+// name (or "Player") when the request has no usable one.
+func applyName(c *ws.Client, requested string) string {
+	name := cleanName(requested)
+	if name == "" {
+		name = c.GetName()
+	}
+	if name == "" {
+		name = "Player"
+	}
+	c.SetName(name)
+	return name
 }
 
 // NewManager creates a Manager wired to the Hub and Queue.
@@ -50,6 +222,7 @@ func NewManager(hub *ws.Hub, queue *matchmaking.Queue) *Manager {
 		spectatorReactionCooldowns: make(map[string]time.Time),
 		tournamentMgr:              tournament.NewManager(),
 		privateLobbies:             make(map[string]*PrivateLobby),
+		healthCacheTTL:             time.Second,
 	}
 }
 
@@ -105,6 +278,9 @@ type gameEndPayload struct {
 	Stats       *game.MatchStats `json:"stats,omitempty"`
 	IsSpectator bool             `json:"isSpectator,omitempty"`
 	IsForfeit   bool             `json:"isForfeit,omitempty"`
+	// LeaverName is set for spectators of a forfeited match: the player
+	// who left. IsForfeit is only sent to the player who won by it.
+	LeaverName string `json:"leaverName,omitempty"`
 }
 
 type finalScore struct {
@@ -252,6 +428,10 @@ type PrivateLobby struct {
 
 // RouteMessage implements ws.MessageRouter.
 func (m *Manager) RouteMessage(client *ws.Client, envelope ws.Envelope) {
+	if lobbyMessages[envelope.Type] {
+		m.lobbyMu.Lock()
+		defer m.lobbyMu.Unlock()
+	}
 	switch envelope.Type {
 	case "join_queue":
 		m.handleJoinQueue(client, envelope.Payload)
@@ -294,10 +474,9 @@ func (m *Manager) RouteMessage(client *ws.Client, envelope ws.Envelope) {
 	case "leave_private":
 		m.handleLeavePrivate(client)
 	default:
-		log.Printf("[manager] unknown message type from %s: %s", client.ID, envelope.Type)
 		client.SendMessage("error", errorPayload{
 			Code:    "UNKNOWN_TYPE",
-			Message: "Unknown message type: " + envelope.Type,
+			Message: "Unknown message type.",
 		})
 	}
 }
@@ -317,7 +496,10 @@ func (m *Manager) handleJoinQueue(client *ws.Client, payload json.RawMessage) {
 	}
 
 	var p joinQueuePayload
-	if err := json.Unmarshal(payload, &p); err != nil || p.Name == "" {
+	if err := json.Unmarshal(payload, &p); err == nil {
+		p.Name = cleanName(p.Name)
+	}
+	if p.Name == "" {
 		client.SendMessage("error", errorPayload{
 			Code:    "INVALID_PAYLOAD",
 			Message: "Name is required to join the queue.",
@@ -325,7 +507,14 @@ func (m *Manager) handleJoinQueue(client *ws.Client, payload json.RawMessage) {
 		return
 	}
 
-	client.Name = p.Name
+	if m.queue.Contains(client.ID) {
+		client.SendMessage("error", errorPayload{
+			Code:    "ALREADY_IN_QUEUE",
+			Message: "You are already in the queue.",
+		})
+		return
+	}
+	client.SetName(p.Name)
 
 	err := m.queue.Enqueue(matchmaking.QueueEntry{
 		ClientID: client.ID,
@@ -340,7 +529,7 @@ func (m *Manager) handleJoinQueue(client *ws.Client, payload json.RawMessage) {
 		return
 	}
 
-	log.Printf("[manager] %s (%s) joined queue. Queue size: %d", p.Name, client.ID, m.queue.Size())
+	log.Printf("[manager] %q (%s) joined queue. Queue size: %d", p.Name, client.ID, m.queue.Size())
 
 	client.SendMessage("queue_status", queueStatusPayload{
 		Status:         "waiting",
@@ -348,13 +537,7 @@ func (m *Manager) handleJoinQueue(client *ws.Client, payload json.RawMessage) {
 		PlayersInQueue: m.queue.Size(),
 	})
 
-	// Try to match
-	match, found := m.queue.TryMatch()
-	if !found {
-		return
-	}
-
-	m.createRoom(match)
+	m.matchQueued()
 }
 
 func (m *Manager) handleLeaveQueue(client *ws.Client) {
@@ -385,14 +568,9 @@ func (m *Manager) handlePlayerInput(client *ws.Client, payload json.RawMessage) 
 		dir = 1
 	}
 
-	m.mu.RLock()
-	room, ok := m.rooms[roomID]
-	m.mu.RUnlock()
-	if !ok {
-		return
+	if room := m.GetRoom(roomID); room != nil {
+		room.SetInput(client.ID, dir)
 	}
-
-	room.SetInput(client.ID, dir)
 }
 
 func (m *Manager) handlePing(client *ws.Client, payload json.RawMessage) {
@@ -423,21 +601,13 @@ func (m *Manager) handleTaunt(client *ws.Client, payload json.RawMessage) {
 	}
 
 	// Rate limit: 2 second cooldown per player
-	m.tauntMu.Lock()
-	lastTaunt, exists := m.tauntCooldowns[client.ID]
-	now := time.Now()
-	if exists && now.Sub(lastTaunt) < 2*time.Second {
-		m.tauntMu.Unlock()
+	if !m.cooldownOver(m.tauntCooldowns, client.ID, 2*time.Second) {
 		return
 	}
-	m.tauntCooldowns[client.ID] = now
-	m.tauntMu.Unlock()
 
 	// Look up the room to get both player IDs
-	m.mu.RLock()
-	room, ok := m.rooms[roomID]
-	m.mu.RUnlock()
-	if !ok {
+	room := m.GetRoom(roomID)
+	if room == nil {
 		return
 	}
 
@@ -455,11 +625,7 @@ func (m *Manager) handleTaunt(client *ws.Client, payload json.RawMessage) {
 	}
 
 	// Also send to spectators
-	m.specMu.RLock()
-	for _, spec := range m.spectators[roomID] {
-		spec.SendMessage("taunt", broadcast)
-	}
-	m.specMu.RUnlock()
+	m.eachSpectator(roomID, func(spec *ws.Client) { spec.SendMessage("taunt", broadcast) })
 }
 
 func (m *Manager) handleRematchRequest(client *ws.Client, payload json.RawMessage) {
@@ -468,68 +634,67 @@ func (m *Manager) handleRematchRequest(client *ws.Client, payload json.RawMessag
 		return
 	}
 
-	m.rematchMu.Lock()
-	rs, ok := m.rematches[p.RoomID]
-	if !ok {
-		m.rematchMu.Unlock()
+	rs, result := m.requestRematch(p.RoomID, client.ID)
+	switch result {
+	case rematchUnknown:
 		client.SendMessage("rematch_status", rematchStatusPayload{Status: "timeout", RoomID: p.RoomID})
 		return
-	}
-
-	// Validate player is a participant
-	if client.ID != rs.Player1ID && client.ID != rs.Player2ID {
-		m.rematchMu.Unlock()
+	case rematchIgnored:
 		return
-	}
-
-	// Mark this player's request
-	rs.Requests[client.ID] = true
-
-	// Check if both players have requested
-	if len(rs.Requests) < 2 {
-		m.rematchMu.Unlock()
+	case rematchWaiting:
 		client.SendMessage("rematch_status", rematchStatusPayload{Status: "waiting", RoomID: p.RoomID})
 		return
 	}
 
-	// Both players agreed — cancel timer and clean up
-	rs.Timer.Stop()
-	delete(m.rematches, p.RoomID)
-	m.rematchMu.Unlock()
-
-	// Notify both
-	if c := m.hub.GetClient(rs.Player1ID); c != nil {
-		c.SendMessage("rematch_status", rematchStatusPayload{Status: "accepted", RoomID: p.RoomID})
-	}
-	if c := m.hub.GetClient(rs.Player2ID); c != nil {
-		c.SendMessage("rematch_status", rematchStatusPayload{Status: "accepted", RoomID: p.RoomID})
+	declined := func() {
+		for _, id := range []string{rs.Player1ID, rs.Player2ID} {
+			if c := m.hub.GetClient(id); c != nil {
+				c.SendMessage("rematch_status", rematchStatusPayload{Status: "declined", RoomID: p.RoomID})
+			}
+		}
 	}
 
-	// Create new room with the same players
-	m.createRoomWithOptions(&matchmaking.MatchResult{
-		Player1: matchmaking.QueueEntry{ClientID: rs.Player1ID, Name: rs.P1Name, JoinedAt: time.Now()},
-		Player2: matchmaking.QueueEntry{ClientID: rs.Player2ID, Name: rs.P2Name, JoinedAt: time.Now()},
-	}, rs.ScoreToWin)
+	// Either player may have moved on (queued, spectating, opened a lobby)
+	// after asking; starting the rematch would put them in two places.
+	if !m.isFree(rs.Player1ID) || !m.isFree(rs.Player2ID) {
+		declined()
+		return
+	}
+
+	m.hook("rematch:before-start")
+
+	// A player whose connection is ending is no longer returned here.
+	c1, c2 := m.hub.GetClient(rs.Player1ID), m.hub.GetClient(rs.Player2ID)
+	if c1 == nil || c2 == nil {
+		declined()
+		return
+	}
+	c1.SendMessage("rematch_status", rematchStatusPayload{Status: "accepted", RoomID: p.RoomID})
+	c2.SendMessage("rematch_status", rematchStatusPayload{Status: "accepted", RoomID: p.RoomID})
+	m.startRoom(c1, c2, rs.P1Name, rs.P2Name, rs.ScoreToWin)
+}
+
+// isFree reports whether a connected player is outside every queue,
+// lobby, tournament and room.
+func (m *Manager) isFree(clientID string) bool {
+	c := m.hub.GetClient(clientID)
+	return c != nil && c.GetRoomID() == "" && c.GetTournamentID() == "" && !m.queue.Contains(clientID)
 }
 
 func (m *Manager) handleListMatches(client *ws.Client) {
-	m.mu.RLock()
-	matches := make([]matchInfo, 0, len(m.rooms))
-	for id, room := range m.rooms {
+	rooms := m.roomList()
+	matches := make([]matchInfo, 0, len(rooms))
+	for id, room := range rooms {
 		p1Name, p2Name, p1Score, p2Score := room.GetMatchInfo()
-		m.specMu.RLock()
-		specCount := len(m.spectators[id])
-		m.specMu.RUnlock()
 		matches = append(matches, matchInfo{
 			RoomID:         id,
 			Player1Name:    p1Name,
 			Player2Name:    p2Name,
 			P1Score:        p1Score,
 			P2Score:        p2Score,
-			SpectatorCount: specCount,
+			SpectatorCount: m.spectatorCount(id),
 		})
 	}
-	m.mu.RUnlock()
 	client.SendMessage("match_list", matchListPayload{Matches: matches})
 }
 
@@ -548,11 +713,12 @@ func (m *Manager) handleSpectateMatch(client *ws.Client, payload json.RawMessage
 		return
 	}
 
-	// Validate room exists
-	m.mu.RLock()
-	room, ok := m.rooms[p.RoomID]
-	m.mu.RUnlock()
-	if !ok {
+	// Validate room exists and is still being played. A room that finishes
+	// after this check runs its end-of-match callback only once this
+	// handler has released lobbyMu, so that callback will see the new
+	// spectator and send it game_end after the game_start below.
+	room := m.GetRoom(p.RoomID)
+	if room == nil || room.IsOver() {
 		client.SendMessage("error", errorPayload{
 			Code:    "ROOM_NOT_FOUND",
 			Message: "That match has ended.",
@@ -563,18 +729,16 @@ func (m *Manager) handleSpectateMatch(client *ws.Client, payload json.RawMessage
 	// Remove from queue if present
 	m.queue.Dequeue(client.ID)
 
-	// Add to spectators list
-	m.specMu.Lock()
-	m.spectators[p.RoomID] = append(m.spectators[p.RoomID], client)
-	m.specMu.Unlock()
-
+	m.addSpectator(p.RoomID, client)
 	client.SetRoomID("spec:" + p.RoomID)
+
+	m.hook("spectate:before-start")
 
 	// Send game_start with spectator info
 	p1Name, p2Name, p1Score, p2Score := room.GetMatchInfo()
 	client.SendMessage("game_start", gameStartPayload{
 		RoomID:      p.RoomID,
-		You:         playerInfo{ID: client.ID, Name: client.Name, Side: "left"},
+		You:         playerInfo{ID: client.ID, Name: client.GetName(), Side: "left"},
 		Opponent:    playerInfo{ID: "", Name: "", Side: "right"},
 		Arena:       arenaInfo{Width: game.ArenaWidth, Height: game.ArenaHeight},
 		Countdown:   0,
@@ -605,12 +769,19 @@ func (m *Manager) handleLeaveSpectate(client *ws.Client) {
 	}
 	actualRoomID := strings.TrimPrefix(roomID, "spec:")
 
-	m.specMu.Lock()
-	m.removeSpectatorLocked(actualRoomID, client.ID)
-	m.specMu.Unlock()
+	m.removeSpectator(actualRoomID, client.ID)
 
 	client.SetRoomID("")
 	log.Printf("[manager] %s left spectating room %s", client.ID, actualRoomID)
+}
+
+// stopSpectating takes a client off the spectator list of the match it is
+// watching, if any, and clears its room. Callers hold lobbyMu.
+func (m *Manager) stopSpectating(c *ws.Client) {
+	if old := c.GetRoomID(); strings.HasPrefix(old, "spec:") {
+		m.removeSpectator(strings.TrimPrefix(old, "spec:"), c.ID)
+		c.ClearRoomID(old)
+	}
 }
 
 func (m *Manager) handleSpectatorReaction(client *ws.Client, payload json.RawMessage) {
@@ -631,27 +802,18 @@ func (m *Manager) handleSpectatorReaction(client *ws.Client, payload json.RawMes
 	}
 
 	// Rate limit: 1 second cooldown
-	m.tauntMu.Lock()
-	lastReaction, exists := m.spectatorReactionCooldowns[client.ID]
-	now := time.Now()
-	if exists && now.Sub(lastReaction) < 1*time.Second {
-		m.tauntMu.Unlock()
+	if !m.cooldownOver(m.spectatorReactionCooldowns, client.ID, time.Second) {
 		return
 	}
-	m.spectatorReactionCooldowns[client.ID] = now
-	m.tauntMu.Unlock()
 
 	// Broadcast to all players + spectators in the room
 	broadcast := spectatorReactionBroadcast{
-		SpectatorName: client.Name,
+		SpectatorName: client.GetName(),
 		ReactionID:    p.ReactionID,
 	}
 
 	// Send to players
-	m.mu.RLock()
-	room, ok := m.rooms[actualRoomID]
-	m.mu.RUnlock()
-	if ok {
+	if room := m.GetRoom(actualRoomID); room != nil {
 		p1ID, p2ID := room.GetPlayerIDs()
 		if c := m.hub.GetClient(p1ID); c != nil {
 			c.SendMessage("spectator_reaction", broadcast)
@@ -662,204 +824,25 @@ func (m *Manager) handleSpectatorReaction(client *ws.Client, payload json.RawMes
 	}
 
 	// Send to all spectators
-	m.specMu.RLock()
-	for _, spec := range m.spectators[actualRoomID] {
-		spec.SendMessage("spectator_reaction", broadcast)
-	}
-	m.specMu.RUnlock()
+	m.eachSpectator(actualRoomID, func(spec *ws.Client) { spec.SendMessage("spectator_reaction", broadcast) })
 }
 
-// removeSpectatorLocked removes a spectator from a room. Must hold specMu write lock.
-func (m *Manager) removeSpectatorLocked(roomID, clientID string) {
-	specs := m.spectators[roomID]
-	for i, s := range specs {
-		if s.ID == clientID {
-			m.spectators[roomID] = append(specs[:i], specs[i+1:]...)
-			break
-		}
-	}
-	if len(m.spectators[roomID]) == 0 {
-		delete(m.spectators, roomID)
-	}
+func (m *Manager) createRoom(match *matchmaking.MatchResult) bool {
+	return m.createRoomWithOptions(match, game.WinScore)
 }
 
-func (m *Manager) createRoom(match *matchmaking.MatchResult) {
-	m.createRoomWithOptions(match, game.WinScore)
-}
-
-func (m *Manager) createRoomWithOptions(match *matchmaking.MatchResult, scoreToWin int) {
-	roomID := uuid.New().String()
-
+// createRoomWithOptions starts a match between two matched players. It
+// returns false, and starts nothing, when either player's connection has
+// ended; the caller decides what happens to the other one.
+func (m *Manager) createRoomWithOptions(match *matchmaking.MatchResult, scoreToWin int) bool {
 	c1 := m.hub.GetClient(match.Player1.ClientID)
 	c2 := m.hub.GetClient(match.Player2.ClientID)
 	if c1 == nil || c2 == nil {
 		log.Printf("[manager] matched player disconnected before room creation")
-		// Re-queue the surviving player so they aren't silently dropped
-		if c1 != nil {
-			m.queue.Enqueue(matchmaking.QueueEntry{
-				ClientID: match.Player1.ClientID,
-				Name:     match.Player1.Name,
-				JoinedAt: time.Now(),
-			})
-			c1.SendMessage("queue_status", queueStatusPayload{
-				Status:         "waiting",
-				Position:       m.queue.Size(),
-				PlayersInQueue: m.queue.Size(),
-			})
-		}
-		if c2 != nil {
-			m.queue.Enqueue(matchmaking.QueueEntry{
-				ClientID: match.Player2.ClientID,
-				Name:     match.Player2.Name,
-				JoinedAt: time.Now(),
-			})
-			c2.SendMessage("queue_status", queueStatusPayload{
-				Status:         "waiting",
-				Position:       m.queue.Size(),
-				PlayersInQueue: m.queue.Size(),
-			})
-		}
-		return
+		return false
 	}
-
-	log.Printf("[manager] creating room %s: %s vs %s (scoreToWin=%d)", roomID, match.Player1.Name, match.Player2.Name, scoreToWin)
-
-	// Broadcast callback — sends game state to both players and spectators.
-	// Uses SafeSendRaw to avoid panic on closed channel after disconnect.
-	broadcast := func(state game.GameState) {
-		data, err := ws.MarshalEnvelope("game_state", state)
-		if err != nil {
-			return
-		}
-		c1.SafeSendRaw(data)
-		c2.SafeSendRaw(data)
-		// Also send to spectators
-		m.specMu.RLock()
-		for _, spec := range m.spectators[roomID] {
-			spec.SafeSendRaw(data)
-		}
-		m.specMu.RUnlock()
-	}
-
-	// Score callback
-	onScore := func(scorerID, scorerName string, p1Score, p2Score int) {
-		payload := scoreUpdatePayload{
-			ScorerID:     scorerID,
-			ScorerName:   scorerName,
-			Player1Score: p1Score,
-			Player2Score: p2Score,
-		}
-		c1.SendMessage("score_update", payload)
-		c2.SendMessage("score_update", payload)
-		// Also send to spectators
-		m.specMu.RLock()
-		for _, spec := range m.spectators[roomID] {
-			spec.SendMessage("score_update", payload)
-		}
-		m.specMu.RUnlock()
-	}
-
-	// Game end callback
-	onEnd := func(roomID, winnerID, winnerName string, p1Score, p2Score int, stats game.MatchStats) {
-		payload := gameEndPayload{
-			WinnerID:   winnerID,
-			WinnerName: winnerName,
-			FinalScore: finalScore{Player1: p1Score, Player2: p2Score},
-			RoomID:     roomID,
-			Stats:      &stats,
-		}
-		c1.SendMessage("game_end", payload)
-		c2.SendMessage("game_end", payload)
-
-		// Notify spectators
-		m.specMu.Lock()
-		for _, spec := range m.spectators[roomID] {
-			spec.SendMessage("game_end", gameEndPayload{
-				WinnerID:    winnerID,
-				WinnerName:  winnerName,
-				FinalScore:  finalScore{Player1: p1Score, Player2: p2Score},
-				RoomID:      roomID,
-				Stats:       &stats,
-				IsSpectator: true,
-			})
-			spec.SetRoomID("")
-		}
-		delete(m.spectators, roomID)
-		m.specMu.Unlock()
-
-		// Clean up
-		c1.SetRoomID("")
-		c2.SetRoomID("")
-		m.RemoveRoom(roomID)
-
-		// Create rematch opportunity
-		m.rematchMu.Lock()
-		rs := &rematchState{
-			RoomID:     roomID,
-			Player1ID:  c1.ID,
-			Player2ID:  c2.ID,
-			P1Name:     match.Player1.Name,
-			P2Name:     match.Player2.Name,
-			ScoreToWin: scoreToWin,
-			Requests:   make(map[string]bool),
-		}
-		rs.Timer = time.AfterFunc(10*time.Second, func() {
-			m.rematchMu.Lock()
-			if _, ok := m.rematches[roomID]; ok {
-				delete(m.rematches, roomID)
-				m.rematchMu.Unlock()
-				// Notify both players of timeout
-				if tc := m.hub.GetClient(rs.Player1ID); tc != nil {
-					tc.SendMessage("rematch_status", rematchStatusPayload{Status: "timeout", RoomID: roomID})
-				}
-				if tc := m.hub.GetClient(rs.Player2ID); tc != nil {
-					tc.SendMessage("rematch_status", rematchStatusPayload{Status: "timeout", RoomID: roomID})
-				}
-			} else {
-				m.rematchMu.Unlock()
-			}
-		})
-		m.rematches[roomID] = rs
-		m.rematchMu.Unlock()
-	}
-
-	room := game.NewGameRoom(
-		roomID,
-		game.PlayerInfo{ID: match.Player1.ClientID, Name: match.Player1.Name},
-		game.PlayerInfo{ID: match.Player2.ClientID, Name: match.Player2.Name},
-		broadcast,
-		onScore,
-		onEnd,
-		game.WithScoreToWin(scoreToWin),
-	)
-
-	m.mu.Lock()
-	m.rooms[roomID] = room
-	m.mu.Unlock()
-
-	c1.SetRoomID(roomID)
-	c2.SetRoomID(roomID)
-
-	// Send game_start to both players
-	c1.SendMessage("game_start", gameStartPayload{
-		RoomID:     roomID,
-		You:        playerInfo{ID: c1.ID, Name: c1.Name, Side: "left"},
-		Opponent:   playerInfo{ID: c2.ID, Name: c2.Name, Side: "right"},
-		Arena:      arenaInfo{Width: game.ArenaWidth, Height: game.ArenaHeight},
-		Countdown:  3,
-		ScoreToWin: scoreToWin,
-	})
-	c2.SendMessage("game_start", gameStartPayload{
-		RoomID:     roomID,
-		You:        playerInfo{ID: c2.ID, Name: c2.Name, Side: "right"},
-		Opponent:   playerInfo{ID: c1.ID, Name: c1.Name, Side: "left"},
-		Arena:      arenaInfo{Width: game.ArenaWidth, Height: game.ArenaHeight},
-		Countdown:  3,
-		ScoreToWin: scoreToWin,
-	})
-
-	// Start the game loop
-	go room.Run()
+	m.startRoom(c1, c2, match.Player1.Name, match.Player2.Name, scoreToWin)
+	return true
 }
 
 // --- Tournament handlers ---
@@ -876,16 +859,12 @@ func (m *Manager) handleCreateTournament(client *ws.Client, payload json.RawMess
 	}
 
 	var p createTournamentPayload
-	if err := json.Unmarshal(payload, &p); err == nil && p.Name != "" {
-		client.Name = p.Name
-	}
-	if client.Name == "" {
-		client.Name = "Player"
-	}
+	json.Unmarshal(payload, &p)
+	name := applyName(client, p.Name)
 
 	id := uuid.New().String()
 	t := m.tournamentMgr.Create(id, client.ID)
-	t.AddParticipant(client.ID, client.Name)
+	t.AddParticipant(client.ID, name)
 	client.SetTournamentID(t.Code)
 
 	// Remove from queue
@@ -894,7 +873,7 @@ func (m *Manager) handleCreateTournament(client *ws.Client, payload json.RawMess
 	client.SendMessage("tournament_created", tournamentCreatedPayload{Code: t.Code})
 	client.SendMessage("tournament_state", m.buildTournamentState(t))
 
-	log.Printf("[tournament] %s created tournament %s (code: %s)", client.Name, id, t.Code)
+	log.Printf("[tournament] %s created tournament %s (code: %s)", client.ID, id, t.Code)
 }
 
 func (m *Manager) handleJoinTournament(client *ws.Client, payload json.RawMessage) {
@@ -913,13 +892,7 @@ func (m *Manager) handleJoinTournament(client *ws.Client, payload json.RawMessag
 		return
 	}
 
-	// Set client name from payload if provided
-	if p.Name != "" {
-		client.Name = p.Name
-	}
-	if client.Name == "" {
-		client.Name = "Player"
-	}
+	name := applyName(client, p.Name)
 
 	t := m.tournamentMgr.Get(strings.ToUpper(p.Code))
 	if t == nil {
@@ -932,7 +905,7 @@ func (m *Manager) handleJoinTournament(client *ws.Client, payload json.RawMessag
 		return
 	}
 
-	if !t.AddParticipant(client.ID, client.Name) {
+	if !t.AddParticipant(client.ID, name) {
 		client.SendMessage("error", errorPayload{Code: "TOURNAMENT_FULL", Message: "Tournament is full."})
 		return
 	}
@@ -942,7 +915,7 @@ func (m *Manager) handleJoinTournament(client *ws.Client, payload json.RawMessag
 	// Remove from queue
 	m.queue.Dequeue(client.ID)
 
-	log.Printf("[tournament] %s joined tournament %s", client.Name, t.Code)
+	log.Printf("[tournament] %s joined tournament %s", client.ID, t.Code)
 
 	// Broadcast updated state to all participants
 	m.broadcastTournamentState(t)
@@ -1025,13 +998,7 @@ func (m *Manager) startTournamentMatch(t *tournament.Tournament) {
 			t.RecordMatchResult(p1.ClientID, p1.Name, p2.ClientID, p2.Name, 0, 0)
 		}
 		if t.GetState() == tournament.StateComplete {
-			m.broadcastTournamentState(t)
-			m.clearTournamentIDs(t)
-			_, champName := t.GetChampion()
-			log.Printf("[tournament] %s complete (pre-match forfeit)! Champion: %s", t.Code, champName)
-			time.AfterFunc(30*time.Second, func() {
-				m.tournamentMgr.Remove(t.Code)
-			})
+			m.completeTournament(t, " (pre-match forfeit)")
 		} else {
 			// Wait for host to click Continue
 			t.SetWaitingForContinue(true)
@@ -1047,22 +1014,10 @@ func (m *Manager) createTournamentRoom(t *tournament.Tournament, p1, p2 tourname
 	roomID := uuid.New().String()
 	t.SetActiveRoomID(roomID)
 
-	log.Printf("[tournament] creating room %s for %s vs %s (tournament %s)", roomID, p1.Name, p2.Name, t.Code)
+	log.Printf("[tournament] creating room %s for %q vs %q (tournament %s)", roomID, p1.Name, p2.Name, t.Code)
 
-	broadcast := func(state game.GameState) {
-		data, err := ws.MarshalEnvelope("game_state", state)
-		if err != nil {
-			return
-		}
-		c1.SafeSendRaw(data)
-		c2.SafeSendRaw(data)
-		// Also send to spectators (waiting tournament players)
-		m.specMu.RLock()
-		for _, spec := range m.spectators[roomID] {
-			spec.SafeSendRaw(data)
-		}
-		m.specMu.RUnlock()
-	}
+	// Waiting tournament players watch as spectators.
+	broadcast := m.roomBroadcast(roomID, c1, c2)
 
 	onScore := func(scorerID, scorerName string, p1Score, p2Score int) {
 		payload := scoreUpdatePayload{
@@ -1073,50 +1028,31 @@ func (m *Manager) createTournamentRoom(t *tournament.Tournament, p1, p2 tourname
 		}
 		c1.SendMessage("score_update", payload)
 		c2.SendMessage("score_update", payload)
-		m.specMu.RLock()
-		for _, spec := range m.spectators[roomID] {
-			spec.SendMessage("score_update", payload)
-		}
-		m.specMu.RUnlock()
+		m.eachSpectator(roomID, func(spec *ws.Client) { spec.SendMessage("score_update", payload) })
 	}
 
+	// Like the public onEnd, this takes lobbyMu so it cannot interleave
+	// with a disconnect that reassigns the host or a player leaving.
 	onEnd := func(endRoomID, winnerID, winnerName string, p1Score, p2Score int, stats game.MatchStats) {
-		// Send game_end to players
-		endPayload := gameEndPayload{
+		m.lobbyMu.Lock()
+		defer m.lobbyMu.Unlock()
+
+		if t.GetActiveRoomID() == endRoomID {
+			t.SetActiveRoomID("")
+		}
+		if !m.finishRoom(endRoomID, []*ws.Client{c1, c2}, gameEndPayload{
 			WinnerID:   winnerID,
 			WinnerName: winnerName,
 			FinalScore: finalScore{Player1: p1Score, Player2: p2Score},
 			RoomID:     endRoomID,
 			Stats:      &stats,
+		}, true) {
+			return // already finished by a forfeit or cancellation
 		}
-		c1.SendMessage("game_end", endPayload)
-		c2.SendMessage("game_end", endPayload)
-
-		// Send game_end to spectators
-		m.specMu.Lock()
-		for _, spec := range m.spectators[endRoomID] {
-			spec.SendMessage("game_end", gameEndPayload{
-				WinnerID:    winnerID,
-				WinnerName:  winnerName,
-				FinalScore:  finalScore{Player1: p1Score, Player2: p2Score},
-				RoomID:      endRoomID,
-				Stats:       &stats,
-				IsSpectator: true,
-			})
-			spec.SetRoomID("")
-		}
-		delete(m.spectators, endRoomID)
-		m.specMu.Unlock()
-
-		// Clean up room
-		c1.SetRoomID("")
-		c2.SetRoomID("")
-		t.SetActiveRoomID("")
-		m.RemoveRoom(endRoomID)
 
 		// If tournament was cancelled/removed while match was in progress, skip tournament logic.
 		// Players will return to lobby via normal game-end flow since their tournamentID was cleared.
-		if m.tournamentMgr.Get(t.Code) == nil {
+		if m.tournamentMgr.Get(t.Code) != t {
 			log.Printf("[tournament] match ended in room %s but tournament %s was already cancelled", endRoomID, t.Code)
 			return
 		}
@@ -1130,17 +1066,8 @@ func (m *Manager) createTournamentRoom(t *tournament.Tournament, p1, p2 tourname
 		}
 		t.RecordMatchResult(winnerID, winnerName, loserID, loserName, p1Score, p2Score)
 
-		// Check if tournament is complete
 		if t.GetState() == tournament.StateComplete {
-			// Broadcast final state then clean up
-			m.broadcastTournamentState(t)
-			m.clearTournamentIDs(t)
-			_, champName := t.GetChampion()
-			log.Printf("[tournament] %s complete! Champion: %s", t.Code, champName)
-			time.AfterFunc(30*time.Second, func() {
-				m.tournamentMgr.Remove(t.Code)
-				log.Printf("[tournament] %s cleaned up", t.Code)
-			})
+			m.completeTournament(t, "")
 			return
 		}
 
@@ -1158,25 +1085,27 @@ func (m *Manager) createTournamentRoom(t *tournament.Tournament, p1, p2 tourname
 		onEnd,
 	)
 
-	m.mu.Lock()
-	m.rooms[roomID] = room
-	m.mu.Unlock()
+	m.addRoom(roomID, room)
 
+	// Waiting tournament players may watch other matches; the two about to
+	// play must stop, or that match's end would tear down this one.
+	m.stopSpectating(c1)
+	m.stopSpectating(c2)
 	c1.SetRoomID(roomID)
 	c2.SetRoomID(roomID)
 
 	// Send game_start to both players
 	c1.SendMessage("game_start", gameStartPayload{
 		RoomID:    roomID,
-		You:       playerInfo{ID: c1.ID, Name: c1.Name, Side: "left"},
-		Opponent:  playerInfo{ID: c2.ID, Name: c2.Name, Side: "right"},
+		You:       playerInfo{ID: c1.ID, Name: c1.GetName(), Side: "left"},
+		Opponent:  playerInfo{ID: c2.ID, Name: c2.GetName(), Side: "right"},
 		Arena:     arenaInfo{Width: game.ArenaWidth, Height: game.ArenaHeight},
 		Countdown: 3,
 	})
 	c2.SendMessage("game_start", gameStartPayload{
 		RoomID:    roomID,
-		You:       playerInfo{ID: c2.ID, Name: c2.Name, Side: "right"},
-		Opponent:  playerInfo{ID: c1.ID, Name: c1.Name, Side: "left"},
+		You:       playerInfo{ID: c2.ID, Name: c2.GetName(), Side: "right"},
+		Opponent:  playerInfo{ID: c1.ID, Name: c1.GetName(), Side: "left"},
 		Arena:     arenaInfo{Width: game.ArenaWidth, Height: game.ArenaHeight},
 		Countdown: 3,
 	})
@@ -1188,16 +1117,16 @@ func (m *Manager) createTournamentRoom(t *tournament.Tournament, p1, p2 tourname
 		if wc == nil {
 			continue
 		}
-		// Add as spectator
-		m.specMu.Lock()
-		m.spectators[roomID] = append(m.spectators[roomID], wc)
-		m.specMu.Unlock()
+		// A waiting player may be watching another match; stop that first,
+		// or its end would pull them out of this one.
+		m.stopSpectating(wc)
+		m.addSpectator(roomID, wc)
 		wc.SetRoomID("spec:" + roomID)
 
 		p1Name, p2Name, p1Score, p2Score := room.GetMatchInfo()
 		wc.SendMessage("game_start", gameStartPayload{
 			RoomID:      roomID,
-			You:         playerInfo{ID: wc.ID, Name: wc.Name, Side: "left"},
+			You:         playerInfo{ID: wc.ID, Name: wc.GetName(), Side: "left"},
 			Opponent:    playerInfo{ID: "", Name: "", Side: "right"},
 			Arena:       arenaInfo{Width: game.ArenaWidth, Height: game.ArenaHeight},
 			Countdown:   0,
@@ -1315,49 +1244,35 @@ func (m *Manager) handleLeaveTournament(client *ws.Client) {
 	if state != tournament.StateLobby && state != tournament.StateComplete {
 		log.Printf("[tournament] %s cancelled: %s left (state=%d)", code, client.ID, state)
 
-		// Force-stop any active match
+		// End any active match first, so its players and spectators have
+		// game_end and are out of the room before tournament_cancelled
+		// tells them they can play again. A match that is still going is
+		// stopped as a forfeit. One that has just ended on its own is
+		// finished here with its real result; its end-of-match callback,
+		// waiting for lobbyMu, then finds the room gone and does nothing.
 		activeRoom := t.GetActiveRoomID()
-		if activeRoom != "" {
-			m.mu.RLock()
-			room, roomExists := m.rooms[activeRoom]
-			m.mu.RUnlock()
-
-			if roomExists {
-				room.Stop()
-
-				// Send game_end (forfeit) to both players in the match
-				p1ID, p2ID := room.GetPlayerIDs()
-				for _, pid := range []string{p1ID, p2ID} {
-					if pc := m.hub.GetClient(pid); pc != nil {
-						pc.SendMessage("game_end", gameEndPayload{
-							WinnerID:   "",
-							WinnerName: "",
-							FinalScore: finalScore{},
-							RoomID:     activeRoom,
-							IsForfeit:  true,
-						})
-						pc.SetRoomID("")
-					}
+		if room := m.GetRoom(activeRoom); activeRoom != "" && room != nil {
+			t.SetActiveRoomID("")
+			var players []*ws.Client
+			p1ID, p2ID := room.GetPlayerIDs()
+			for _, pid := range []string{p1ID, p2ID} {
+				if pc := m.hub.GetClient(pid); pc != nil {
+					players = append(players, pc)
 				}
-
-				// Notify spectators
-				m.specMu.Lock()
-				for _, spec := range m.spectators[activeRoom] {
-					spec.SendMessage("game_end", gameEndPayload{
-						WinnerID:    "",
-						WinnerName:  "",
-						FinalScore:  finalScore{},
-						RoomID:      activeRoom,
-						IsSpectator: true,
-						IsForfeit:   true,
-					})
-					spec.SetRoomID("")
-				}
-				delete(m.spectators, activeRoom)
-				m.specMu.Unlock()
-
-				t.SetActiveRoomID("")
-				m.RemoveRoom(activeRoom)
+			}
+			if room.Stop() {
+				m.finishRoom(activeRoom, players, gameEndPayload{
+					RoomID:    activeRoom,
+					IsForfeit: true,
+				}, false)
+			} else if res, ok := room.Result(); ok {
+				m.finishRoom(activeRoom, players, gameEndPayload{
+					WinnerID:   res.WinnerID,
+					WinnerName: res.WinnerName,
+					FinalScore: finalScore{Player1: res.P1Score, Player2: res.P2Score},
+					RoomID:     activeRoom,
+					Stats:      &res.Stats,
+				}, true)
 			}
 		}
 
@@ -1368,14 +1283,20 @@ func (m *Manager) handleLeaveTournament(client *ws.Client) {
 		// Notify ALL remaining participants that the tournament is cancelled
 		for _, p := range t.GetParticipantsCopy() {
 			if c := m.hub.GetClient(p.ClientID); c != nil {
+				c.ClearTournamentID(code)
 				c.SendMessage("tournament_cancelled", map[string]string{
 					"reason": "A player left the tournament.",
 				})
-				c.SetTournamentID("")
 			}
 		}
 
-		m.tournamentMgr.Remove(code)
+		// The leaver too: a player who leaves from a match has only had
+		// its game_end and is waiting for this to get back to the lobby.
+		client.SendMessage("tournament_cancelled", map[string]string{
+			"reason": "You left the tournament.",
+		})
+
+		m.tournamentMgr.RemoveTournament(t)
 		log.Printf("[tournament] %s removed (player left)", code)
 		return
 	}
@@ -1386,7 +1307,7 @@ func (m *Manager) handleLeaveTournament(client *ws.Client) {
 	client.SetTournamentID("")
 
 	if t.ParticipantCount() == 0 {
-		m.tournamentMgr.Remove(code)
+		m.tournamentMgr.RemoveTournament(t)
 		log.Printf("[tournament] %s removed (empty after leave)", code)
 	} else {
 		if wasHost {
@@ -1417,14 +1338,7 @@ func (m *Manager) handleTournamentMatchEnd(tournCode, winnerID, winnerName, lose
 	t.SetActiveRoomID("")
 
 	if t.GetState() == tournament.StateComplete {
-		m.broadcastTournamentState(t)
-		m.clearTournamentIDs(t)
-		_, champName := t.GetChampion()
-		log.Printf("[tournament] %s complete (forfeit)! Champion: %s", t.Code, champName)
-		time.AfterFunc(30*time.Second, func() {
-			m.tournamentMgr.Remove(t.Code)
-			log.Printf("[tournament] %s cleaned up", t.Code)
-		})
+		m.completeTournament(t, " (forfeit)")
 	} else {
 		// Wait for host to click Continue (same as normal match end)
 		t.SetWaitingForContinue(true)
@@ -1432,91 +1346,48 @@ func (m *Manager) handleTournamentMatchEnd(tournCode, winnerID, winnerName, lose
 	}
 }
 
-// clearTournamentIDs clears the TournamentID for all connected participants in a tournament.
+// clearTournamentIDs clears the TournamentID for all connected participants
+// still in this tournament.
 func (m *Manager) clearTournamentIDs(t *tournament.Tournament) {
 	for _, p := range t.GetParticipantsCopy() {
 		if c := m.hub.GetClient(p.ClientID); c != nil {
-			c.SetTournamentID("")
+			c.ClearTournamentID(t.Code)
 		}
 	}
-}
-
-// RemoveRoom cleans up a finished room.
-func (m *Manager) RemoveRoom(roomID string) {
-	m.mu.Lock()
-	delete(m.rooms, roomID)
-	m.mu.Unlock()
-	// Clean up spectators
-	m.specMu.Lock()
-	delete(m.spectators, roomID)
-	m.specMu.Unlock()
-	log.Printf("[manager] room %s removed", roomID)
 }
 
 // HandleDisconnect handles a player disconnecting.
 func (m *Manager) HandleDisconnect(clientID string) {
+	m.lobbyMu.Lock()
+	defer m.lobbyMu.Unlock()
+
 	// Remove from queue if present
 	m.queue.Dequeue(clientID)
 
 	// Clean up taunt cooldown and spectator reaction cooldown
-	m.tauntMu.Lock()
-	delete(m.tauntCooldowns, clientID)
-	delete(m.spectatorReactionCooldowns, clientID)
-	m.tauntMu.Unlock()
+	m.forgetCooldowns(clientID)
 
 	// Clean up any private lobby
-	m.privateMu.Lock()
-	for code, lobby := range m.privateLobbies {
-		if lobby.HostID == clientID {
-			lobby.Timer.Stop()
-			delete(m.privateLobbies, code)
-			log.Printf("[private] lobby %s removed (host %s disconnected)", code, clientID)
-			break
-		}
-	}
-	m.privateMu.Unlock()
+	m.closePrivateLobbiesOf(clientID)
 
-	// Clean up any pending rematch
-	m.rematchMu.Lock()
-	for roomID, rs := range m.rematches {
-		if rs.Player1ID == clientID || rs.Player2ID == clientID {
-			rs.Timer.Stop()
-			delete(m.rematches, roomID)
-			// Notify the other player
-			otherID := rs.Player1ID
-			if otherID == clientID {
-				otherID = rs.Player2ID
-			}
-			if c := m.hub.GetClient(otherID); c != nil {
-				c.SendMessage("rematch_status", rematchStatusPayload{Status: "declined", RoomID: roomID})
-			}
-			break
+	// Clean up any pending rematch and tell the other player
+	for _, rs := range m.cancelRematchesOf(clientID) {
+		otherID := rs.Player1ID
+		if otherID == clientID {
+			otherID = rs.Player2ID
+		}
+		if c := m.hub.GetClient(otherID); c != nil {
+			c.SendMessage("rematch_status", rematchStatusPayload{Status: "declined", RoomID: rs.RoomID})
 		}
 	}
-	m.rematchMu.Unlock()
 
-	// Check if spectating
-	specRoomID := ""
-	m.specMu.Lock()
-	for roomID, specs := range m.spectators {
-		for _, s := range specs {
-			if s.ID == clientID {
-				specRoomID = roomID
-				break
-			}
-		}
-		if specRoomID != "" {
-			break
-		}
-	}
-	if specRoomID != "" {
-		m.removeSpectatorLocked(specRoomID, clientID)
-	}
-	m.specMu.Unlock()
+	// Stop spectating
+	m.removeSpectatorEverywhere(clientID)
 
 	// Check if in a tournament
 	tournCode := m.tournamentMgr.FindByPlayer(clientID)
 	isTournament := false
+	var loserName string
 	if tournCode != "" {
 		t := m.tournamentMgr.Get(tournCode)
 		if t != nil {
@@ -1526,7 +1397,7 @@ func (m *Manager) HandleDisconnect(clientID string) {
 				wasHost := t.IsHost(clientID)
 				t.RemoveParticipant(clientID)
 				if t.ParticipantCount() == 0 {
-					m.tournamentMgr.Remove(tournCode)
+					m.tournamentMgr.RemoveTournament(t)
 					log.Printf("[tournament] %s removed (empty)", tournCode)
 				} else {
 					if wasHost {
@@ -1538,34 +1409,32 @@ func (m *Manager) HandleDisconnect(clientID string) {
 			} else if currentState != tournament.StateComplete {
 				// Tournament is in progress — flag for bracket advancement after forfeit
 				isTournament = true
+				loserName = t.GetParticipantName(clientID)
 
-				// If tournament is between matches (waitingForContinue) and host disconnects,
-				// reassign host and re-broadcast so a new host can click Continue
-				if t.IsWaitingForContinue() {
-					wasHost := t.IsHost(clientID)
-					if wasHost && t.ParticipantCount() > 1 {
-						t.ReassignHost(clientID)
-						log.Printf("[tournament] %s host reassigned during waiting (disconnect)", tournCode)
+				// Disconnected participants stay in the bracket (they forfeit
+				// their next match), so hand the host role to someone still
+				// connected: only the host can start the next match.
+				online := func(id string) bool { return id != clientID && m.hub.GetClient(id) != nil }
+				if !t.HasParticipantWhere(online) {
+					// Nobody left to play or watch: drop the tournament
+					// rather than keeping it forever.
+					m.tournamentMgr.RemoveTournament(t)
+					log.Printf("[tournament] %s removed (all participants disconnected)", tournCode)
+				} else {
+					if t.IsHost(clientID) {
+						t.ReassignHostTo(clientID, online)
+						log.Printf("[tournament] %s host reassigned after disconnect", tournCode)
 					}
-					m.broadcastTournamentState(t)
+					if t.IsWaitingForContinue() {
+						m.broadcastTournamentState(t)
+					}
 				}
 			}
 		}
 	}
 
 	// Check if in a game room
-	m.mu.RLock()
-	var foundRoom *game.GameRoom
-	var foundRoomID string
-	for id, room := range m.rooms {
-		if room.HasPlayer(clientID) {
-			foundRoom = room
-			foundRoomID = id
-			break
-		}
-	}
-	m.mu.RUnlock()
-
+	foundRoomID, foundRoom := m.roomWithPlayer(clientID)
 	if foundRoom == nil {
 		return
 	}
@@ -1578,51 +1447,29 @@ func (m *Manager) HandleDisconnect(clientID string) {
 	winnerID, winnerName, p1Score, p2Score, stats, alreadyFinished := foundRoom.GetForfeitResult(clientID)
 
 	if alreadyFinished {
+		// The room's end-of-match callback is waiting for lobbyMu and will
+		// clean up; it sees this client as gone and offers no rematch.
 		log.Printf("[manager] room %s was already finished, skipping forfeit logic", foundRoomID)
 		return
 	}
 
-	// Get disconnected player's name for tournament result recording
-	var loserName string
-	if c := m.hub.GetClient(clientID); c != nil {
-		loserName = c.Name
+	var players []*ws.Client
+	if winner := m.hub.GetClient(winnerID); winner != nil {
+		players = append(players, winner)
 	}
-
-	// Notify the remaining player
-	winner := m.hub.GetClient(winnerID)
-	if winner != nil {
-		winner.SendMessage("game_end", gameEndPayload{
-			WinnerID:   winnerID,
-			WinnerName: winnerName,
-			FinalScore: finalScore{Player1: p1Score, Player2: p2Score},
-			RoomID:     foundRoomID,
-			Stats:      &stats,
-			IsForfeit:  true,
-		})
-		winner.SetRoomID("")
-	}
-
-	// Notify spectators of game end
-	m.specMu.Lock()
-	for _, spec := range m.spectators[foundRoomID] {
-		spec.SendMessage("game_end", gameEndPayload{
-			WinnerID:    winnerID,
-			WinnerName:  winnerName,
-			FinalScore:  finalScore{Player1: p1Score, Player2: p2Score},
-			RoomID:      foundRoomID,
-			IsSpectator: true,
-		})
-		spec.SetRoomID("")
-	}
-	delete(m.spectators, foundRoomID)
-	m.specMu.Unlock()
+	m.finishRoom(foundRoomID, players, gameEndPayload{
+		WinnerID:   winnerID,
+		WinnerName: winnerName,
+		FinalScore: finalScore{Player1: p1Score, Player2: p2Score},
+		RoomID:     foundRoomID,
+		Stats:      &stats,
+		IsForfeit:  true,
+	}, false)
 
 	if isTournament {
 		// Tournament match: advance bracket (onEnd was bypassed by Stop())
 		m.handleTournamentMatchEnd(tournCode, winnerID, winnerName, clientID, loserName, p1Score, p2Score)
 	}
-
-	m.RemoveRoom(foundRoomID)
 }
 
 // handleLeaveMatch allows a player to voluntarily forfeit and leave a match.
@@ -1630,24 +1477,13 @@ func (m *Manager) handleLeaveMatch(client *ws.Client) {
 	clientID := client.ID
 
 	// Find the room this player is in
-	m.mu.RLock()
-	var foundRoom *game.GameRoom
-	var foundRoomID string
-	for id, room := range m.rooms {
-		if room.HasPlayer(clientID) {
-			foundRoom = room
-			foundRoomID = id
-			break
-		}
-	}
-	m.mu.RUnlock()
-
+	foundRoomID, foundRoom := m.roomWithPlayer(clientID)
 	if foundRoom == nil {
 		return
 	}
 
 	// Check if this is a tournament match
-	tournCode := m.tournamentMgr.FindByPlayer(clientID)
+	tournCode := client.GetTournamentID()
 	isTournament := false
 	if tournCode != "" {
 		if t := m.tournamentMgr.Get(tournCode); t != nil && t.GetState() != tournament.StateLobby {
@@ -1667,93 +1503,38 @@ func (m *Manager) handleLeaveMatch(client *ws.Client) {
 		return
 	}
 
-	// Notify the remaining player
-	winner := m.hub.GetClient(winnerID)
-	if winner != nil {
-		winner.SendMessage("game_end", gameEndPayload{
-			WinnerID:   winnerID,
-			WinnerName: winnerName,
-			FinalScore: finalScore{Player1: p1Score, Player2: p2Score},
-			RoomID:     foundRoomID,
-			Stats:      &stats,
-			IsForfeit:  true,
-		})
-		winner.SetRoomID("")
+	// Clear the leaving player's room and notify the remaining player
+	client.ClearRoomID(foundRoomID)
+	var players []*ws.Client
+	if winner := m.hub.GetClient(winnerID); winner != nil {
+		players = append(players, winner)
 	}
-
-	// Notify spectators of game end
-	m.specMu.Lock()
-	for _, spec := range m.spectators[foundRoomID] {
-		spec.SendMessage("game_end", gameEndPayload{
-			WinnerID:    winnerID,
-			WinnerName:  winnerName,
-			FinalScore:  finalScore{Player1: p1Score, Player2: p2Score},
-			RoomID:      foundRoomID,
-			IsSpectator: true,
-		})
-		spec.SetRoomID("")
-	}
-	delete(m.spectators, foundRoomID)
-	m.specMu.Unlock()
-
-	// Clear the leaving player's room
-	client.SetRoomID("")
+	m.finishRoom(foundRoomID, players, gameEndPayload{
+		WinnerID:   winnerID,
+		WinnerName: winnerName,
+		FinalScore: finalScore{Player1: p1Score, Player2: p2Score},
+		RoomID:     foundRoomID,
+		Stats:      &stats,
+		IsForfeit:  true,
+	}, false)
 
 	if isTournament {
 		// Tournament match: advance bracket (onEnd was bypassed by Stop())
-		m.handleTournamentMatchEnd(tournCode, winnerID, winnerName, clientID, client.Name, p1Score, p2Score)
+		m.handleTournamentMatchEnd(tournCode, winnerID, winnerName, clientID, client.GetName(), p1Score, p2Score)
 	} else {
-		// Regular match: create rematch opportunity
-		m.rematchMu.Lock()
-		if rs, ok := m.rematches[foundRoomID]; ok {
-			rs.Timer.Stop()
-			delete(m.rematches, foundRoomID)
-		}
-		m.rematchMu.Unlock()
+		m.cancelRematch(foundRoomID)
 	}
-
-	m.RemoveRoom(foundRoomID)
 }
 
 // handlePauseGame toggles the pause state for a game room.
 // Either player can pause or unpause. Spectators cannot pause.
 func (m *Manager) handlePauseGame(client *ws.Client) {
-	clientID := client.ID
-
-	// Find the room this player is in
-	m.mu.RLock()
-	var foundRoom *game.GameRoom
-	for _, room := range m.rooms {
-		if room.HasPlayer(clientID) {
-			foundRoom = room
-			break
-		}
+	if _, room := m.roomWithPlayer(client.ID); room != nil {
+		room.TogglePause(client.ID)
 	}
-	m.mu.RUnlock()
-
-	if foundRoom == nil {
-		return
-	}
-
-	foundRoom.TogglePause(clientID)
 }
 
 // --- Private lobby handlers ---
-
-const privateLobbyCodeChars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
-
-func (m *Manager) generatePrivateLobbyCode() string {
-	for {
-		code := make([]byte, 4)
-		for i := range code {
-			code[i] = privateLobbyCodeChars[rand.Intn(len(privateLobbyCodeChars))]
-		}
-		s := string(code)
-		if _, exists := m.privateLobbies[s]; !exists {
-			return s
-		}
-	}
-}
 
 func (m *Manager) handleCreatePrivate(client *ws.Client, payload json.RawMessage) {
 	// Validate not already in a game or private lobby
@@ -1767,12 +1548,8 @@ func (m *Manager) handleCreatePrivate(client *ws.Client, payload json.RawMessage
 	}
 
 	var p createPrivatePayload
-	if err := json.Unmarshal(payload, &p); err == nil && p.Name != "" {
-		client.Name = p.Name
-	}
-	if client.Name == "" {
-		client.Name = "Player"
-	}
+	json.Unmarshal(payload, &p)
+	name := applyName(client, p.Name)
 
 	scoreToWin := p.ScoreToWin
 	if scoreToWin != 5 && scoreToWin != 7 && scoreToWin != 11 {
@@ -1782,47 +1559,15 @@ func (m *Manager) handleCreatePrivate(client *ws.Client, payload json.RawMessage
 	// Remove from queue if present
 	m.queue.Dequeue(client.ID)
 
-	m.privateMu.Lock()
-	code := m.generatePrivateLobbyCode()
-	lobby := &PrivateLobby{
-		Code:       code,
-		HostID:     client.ID,
-		HostName:   client.Name,
-		ScoreToWin: scoreToWin,
-		CreatedAt:  time.Now(),
-	}
-	// Auto-expire after 2 minutes
-	lobby.Timer = time.AfterFunc(2*time.Minute, func() {
-		m.privateMu.Lock()
-		if _, ok := m.privateLobbies[code]; ok {
-			delete(m.privateLobbies, code)
-			m.privateMu.Unlock()
-			// Notify host if still connected
-			if c := m.hub.GetClient(client.ID); c != nil {
-				if c.GetRoomID() == "private:"+code {
-					c.SetRoomID("")
-				}
-				c.SendMessage("error", errorPayload{
-					Code:    "LOBBY_EXPIRED",
-					Message: "Private lobby expired (2 minute timeout).",
-				})
-			}
-			log.Printf("[private] lobby %s expired", code)
-		} else {
-			m.privateMu.Unlock()
-		}
-	})
-	m.privateLobbies[code] = lobby
-	m.privateMu.Unlock()
-
-	client.SetRoomID("private:" + code)
+	lobby := m.openPrivateLobby(client.ID, name, scoreToWin)
+	client.SetRoomID("private:" + lobby.Code)
 
 	client.SendMessage("private_lobby_created", privateLobbyCreatedPayload{
-		Code:       code,
+		Code:       lobby.Code,
 		ScoreToWin: scoreToWin,
 	})
 
-	log.Printf("[private] %s created lobby %s (scoreToWin=%d)", client.Name, code, scoreToWin)
+	log.Printf("[private] %s created lobby %s (scoreToWin=%d)", client.ID, lobby.Code, scoreToWin)
 }
 
 func (m *Manager) handleJoinPrivate(client *ws.Client, payload json.RawMessage) {
@@ -1841,54 +1586,38 @@ func (m *Manager) handleJoinPrivate(client *ws.Client, payload json.RawMessage) 
 		return
 	}
 
-	if p.Name != "" {
-		client.Name = p.Name
-	}
-	if client.Name == "" {
-		client.Name = "Player"
-	}
+	name := applyName(client, p.Name)
 
 	code := strings.ToUpper(p.Code)
 
-	m.privateMu.Lock()
-	lobby, ok := m.privateLobbies[code]
-	if !ok {
-		m.privateMu.Unlock()
-		client.SendMessage("error", errorPayload{Code: "LOBBY_NOT_FOUND", Message: "No lobby with that code."})
+	lobby, errCode := m.claimPrivateLobby(code, client.ID)
+	switch errCode {
+	case "LOBBY_NOT_FOUND":
+		client.SendMessage("error", errorPayload{Code: errCode, Message: "No lobby with that code."})
+		return
+	case "SELF_JOIN":
+		client.SendMessage("error", errorPayload{Code: errCode, Message: "You can't join your own lobby."})
 		return
 	}
 
-	// Don't let host join their own lobby
-	if lobby.HostID == client.ID {
-		m.privateMu.Unlock()
-		client.SendMessage("error", errorPayload{Code: "SELF_JOIN", Message: "You can't join your own lobby."})
-		return
+	// Clear the host's lobby room ID
+	if c := m.hub.GetClient(lobby.HostID); c != nil {
+		c.ClearRoomID("private:" + code)
 	}
-
-	// Grab lobby data and clean up
-	hostID := lobby.HostID
-	hostName := lobby.HostName
-	scoreToWin := lobby.ScoreToWin
-	lobby.Timer.Stop()
-	delete(m.privateLobbies, code)
-	m.privateMu.Unlock()
-
-	// Clear both players' private roomIDs
-	if c := m.hub.GetClient(hostID); c != nil {
-		c.SetRoomID("")
-	}
-	client.SetRoomID("")
 
 	// Remove joiner from queue
 	m.queue.Dequeue(client.ID)
 
-	log.Printf("[private] %s joined lobby %s (host: %s, scoreToWin=%d)", client.Name, code, hostName, scoreToWin)
+	log.Printf("[private] %s joined lobby %s (host: %s, scoreToWin=%d)", client.ID, code, lobby.HostID, lobby.ScoreToWin)
 
 	// Create room with custom scoreToWin
-	m.createRoomWithOptions(&matchmaking.MatchResult{
-		Player1: matchmaking.QueueEntry{ClientID: hostID, Name: hostName, JoinedAt: time.Now()},
-		Player2: matchmaking.QueueEntry{ClientID: client.ID, Name: client.Name, JoinedAt: time.Now()},
-	}, scoreToWin)
+	if !m.createRoomWithOptions(&matchmaking.MatchResult{
+		Player1: matchmaking.QueueEntry{ClientID: lobby.HostID, Name: lobby.HostName, JoinedAt: time.Now()},
+		Player2: matchmaking.QueueEntry{ClientID: client.ID, Name: name, JoinedAt: time.Now()},
+	}, lobby.ScoreToWin) {
+		// The host's connection ended as we joined.
+		client.SendMessage("error", errorPayload{Code: "LOBBY_NOT_FOUND", Message: "That lobby is no longer open."})
+	}
 }
 
 func (m *Manager) handleLeavePrivate(client *ws.Client) {
@@ -1898,12 +1627,7 @@ func (m *Manager) handleLeavePrivate(client *ws.Client) {
 	}
 	code := strings.TrimPrefix(roomID, "private:")
 
-	m.privateMu.Lock()
-	if lobby, ok := m.privateLobbies[code]; ok {
-		lobby.Timer.Stop()
-		delete(m.privateLobbies, code)
-	}
-	m.privateMu.Unlock()
+	m.closePrivateLobby(code)
 
 	client.SetRoomID("")
 	log.Printf("[private] %s left/cancelled lobby %s", client.ID, code)
@@ -1931,4 +1655,208 @@ func (m *Manager) ClientCount() int {
 // QueueSize returns the number of players waiting in the matchmaking queue.
 func (m *Manager) QueueSize() int {
 	return m.queue.Size()
+}
+
+// matchQueued starts matches from the queue while it holds a pair. When a
+// matched player's connection has just ended, the other player goes back in
+// the queue and matching is tried again.
+func (m *Manager) matchQueued() {
+	for {
+		match, found := m.queue.TryMatch()
+		if !found {
+			return
+		}
+		if m.createRoom(match) {
+			continue
+		}
+		for _, p := range []matchmaking.QueueEntry{match.Player1, match.Player2} {
+			c := m.hub.GetClient(p.ClientID)
+			if c == nil || m.queue.Enqueue(p) != nil {
+				continue
+			}
+			c.SendMessage("queue_status", queueStatusPayload{
+				Status:         "waiting",
+				Position:       m.queue.Size(),
+				PlayersInQueue: m.queue.Size(),
+			})
+		}
+	}
+}
+
+// roomBroadcast returns the function a room calls with each new state, to
+// send it to the room's players and spectators. The room sends a frame
+// after releasing its lock, by which time a player may have left and
+// joined another match, so it only goes to clients still in this room.
+func (m *Manager) roomBroadcast(roomID string, c1, c2 *ws.Client) func(game.GameState) {
+	return func(state game.GameState) {
+		data, err := ws.MarshalEnvelope("game_state", state)
+		if err != nil {
+			return
+		}
+		c1.SendRawInRoom(roomID, data)
+		c2.SendRawInRoom(roomID, data)
+		m.eachSpectator(roomID, func(spec *ws.Client) { spec.SendRawInRoom("spec:"+roomID, data) })
+	}
+}
+
+// startRoom creates and runs a public or private match between two
+// connected players. Callers hold lobbyMu.
+func (m *Manager) startRoom(c1, c2 *ws.Client, name1, name2 string, scoreToWin int) {
+	roomID := uuid.New().String()
+
+	log.Printf("[manager] creating room %s: %q vs %q (scoreToWin=%d)", roomID, name1, name2, scoreToWin)
+
+	broadcast := m.roomBroadcast(roomID, c1, c2)
+
+	// Score callback
+	onScore := func(scorerID, scorerName string, p1Score, p2Score int) {
+		payload := scoreUpdatePayload{
+			ScorerID:     scorerID,
+			ScorerName:   scorerName,
+			Player1Score: p1Score,
+			Player2Score: p2Score,
+		}
+		c1.SendMessage("score_update", payload)
+		c2.SendMessage("score_update", payload)
+		m.eachSpectator(roomID, func(spec *ws.Client) { spec.SendMessage("score_update", payload) })
+	}
+
+	// Game end callback. It runs on the room's goroutine after the room
+	// lock is released, and takes lobbyMu like every other change to who is
+	// where, so a spectate, queue or disconnect request is handled either
+	// entirely before it or entirely after it.
+	onEnd := func(roomID, winnerID, winnerName string, p1Score, p2Score int, stats game.MatchStats) {
+		m.lobbyMu.Lock()
+		defer m.lobbyMu.Unlock()
+
+		if !m.finishRoom(roomID, []*ws.Client{c1, c2}, gameEndPayload{
+			WinnerID:   winnerID,
+			WinnerName: winnerName,
+			FinalScore: finalScore{Player1: p1Score, Player2: p2Score},
+			RoomID:     roomID,
+			Stats:      &stats,
+		}, true) {
+			return // already finished by a forfeit
+		}
+		m.hook("end:notified")
+
+		// Offer a rematch only to players who are still connected: a
+		// disconnect that was handled while the room was finishing has
+		// already cleaned up after this player.
+		if m.hub.GetClient(c1.ID) == nil || m.hub.GetClient(c2.ID) == nil {
+			return
+		}
+		m.offerRematch(&rematchState{
+			RoomID:     roomID,
+			Player1ID:  c1.ID,
+			Player2ID:  c2.ID,
+			P1Name:     name1,
+			P2Name:     name2,
+			ScoreToWin: scoreToWin,
+			Requests:   make(map[string]bool),
+		})
+	}
+
+	room := game.NewGameRoom(
+		roomID,
+		game.PlayerInfo{ID: c1.ID, Name: name1},
+		game.PlayerInfo{ID: c2.ID, Name: name2},
+		broadcast,
+		onScore,
+		onEnd,
+		game.WithScoreToWin(scoreToWin),
+	)
+
+	m.addRoom(roomID, room)
+
+	// The queue, private lobbies and rematches only take players who are
+	// not watching a match, but a player must never be left on a
+	// spectator list once they are playing.
+	m.stopSpectating(c1)
+	m.stopSpectating(c2)
+	c1.SetRoomID(roomID)
+	c2.SetRoomID(roomID)
+
+	// Send game_start to both players
+	c1.SendMessage("game_start", gameStartPayload{
+		RoomID:     roomID,
+		You:        playerInfo{ID: c1.ID, Name: c1.GetName(), Side: "left"},
+		Opponent:   playerInfo{ID: c2.ID, Name: c2.GetName(), Side: "right"},
+		Arena:      arenaInfo{Width: game.ArenaWidth, Height: game.ArenaHeight},
+		Countdown:  3,
+		ScoreToWin: scoreToWin,
+	})
+	c2.SendMessage("game_start", gameStartPayload{
+		RoomID:     roomID,
+		You:        playerInfo{ID: c2.ID, Name: c2.GetName(), Side: "right"},
+		Opponent:   playerInfo{ID: c1.ID, Name: c1.GetName(), Side: "left"},
+		Arena:      arenaInfo{Width: game.ArenaWidth, Height: game.ArenaHeight},
+		Countdown:  3,
+		ScoreToWin: scoreToWin,
+	})
+
+	// Start the game loop
+	go room.Run()
+}
+
+// finishRoom removes a finished room and frees its players and spectators
+// before telling them the result, so a request they send in reply (such as
+// join_queue) is not refused as coming from someone still in a game.
+// players receive payload; spectators receive a copy marked IsSpectator,
+// with the match stats when withStats is set. For a forfeit, spectators are
+// told who left instead of being sent IsForfeit, which means "you won
+// because your opponent left". Callers hold lobbyMu.
+//
+// Only the first call for a room does anything; it reports whether this
+// call was that one, so a forfeit and the room's own end-of-match callback
+// never both report the end.
+func (m *Manager) finishRoom(roomID string, players []*ws.Client, payload gameEndPayload, withStats bool) bool {
+	room := m.takeRoom(roomID)
+	if room == nil {
+		return false
+	}
+	for _, c := range players {
+		c.ClearRoomID(roomID)
+	}
+	specs := m.takeSpectators(roomID)
+	for _, s := range specs {
+		s.ClearRoomID("spec:" + roomID)
+	}
+	log.Printf("[manager] room %s removed", roomID)
+
+	for _, c := range players {
+		c.SendMessage("game_end", payload)
+	}
+	specPayload := payload
+	specPayload.IsSpectator = true
+	specPayload.IsForfeit = false
+	if payload.IsForfeit && payload.WinnerID != "" {
+		p1ID, _ := room.GetPlayerIDs()
+		p1Name, p2Name, _, _ := room.GetMatchInfo()
+		specPayload.LeaverName = p1Name
+		if payload.WinnerID == p1ID {
+			specPayload.LeaverName = p2Name
+		}
+	}
+	if !withStats {
+		specPayload.Stats = nil
+	}
+	for _, s := range specs {
+		s.SendMessage("game_end", specPayload)
+	}
+	return true
+}
+
+// completeTournament frees the participants of a finished tournament, then
+// sends them the final bracket, and drops the tournament after 30 seconds.
+func (m *Manager) completeTournament(t *tournament.Tournament, how string) {
+	m.clearTournamentIDs(t)
+	m.broadcastTournamentState(t)
+	m.hook("tournament:complete-sent")
+	_, champName := t.GetChampion()
+	log.Printf("[tournament] %s complete%s! Champion: %q", t.Code, how, champName)
+	time.AfterFunc(30*time.Second, func() {
+		m.tournamentMgr.RemoveTournament(t)
+		log.Printf("[tournament] %s cleaned up", t.Code)
+	})
 }

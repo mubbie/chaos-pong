@@ -1,10 +1,12 @@
 import Phaser from 'phaser';
 import { SocketManager } from './network/socket';
+import { createStatsPoller } from './network/stats';
 import { SynthAudio } from './audio/SynthAudio';
-import { GameScene, setOnLeaveSpectate, setOnPauseChanged } from './scenes/GameScene';
+import { GameScene, holdMessagesUntilSceneReady, setOnLeaveSpectate, setOnPauseChanged, stopHoldingMessages } from './scenes/GameScene';
 import { GameOverScene, setOnPlayAgain } from './scenes/GameOverScene';
 import type { GameStartPayload, QueueStatusPayload, ErrorPayload, RematchStatusPayload, MatchListPayload, GameEndPayload, TournamentCreatedPayload, TournamentStatePayload, BracketMatchInfo, PrivateLobbyCreatedPayload } from './types/messages';
 import { TournamentState } from './types/messages';
+import { ContinueGate } from './tournament/continueGate';
 
 // DOM elements
 const lobby = document.getElementById('lobby')!;
@@ -61,6 +63,14 @@ const controlsToggleBtn = document.getElementById('controls-toggle-btn')!;
 const controlsPanel = document.getElementById('controls-panel')!;
 
 let phaserGame: Phaser.Game | null = null;
+
+// Destroys the Phaser game and stops holding messages for its game scene,
+// which may not have been created yet.
+function destroyGame(): void {
+  stopHoldingMessages();
+  phaserGame?.destroy(true);
+  phaserGame = null;
+}
 let playerName = '';
 let currentRoomId = '';
 let isSpectating = false;
@@ -68,7 +78,8 @@ let matchListInterval: number | null = null;
 let currentTournamentCode = '';
 let isPaused = false;
 let inPrivateLobby = false;
-let continueSent = false;
+// Host's CONTINUE click, pending until the bracket moves on.
+const continueGate = new ContinueGate();
 let lastTournamentState: TournamentStatePayload | null = null;
 
 // --- Mobile device detection ---
@@ -192,13 +203,22 @@ startTournamentBtn.addEventListener('click', () => {
   socket.send('start_tournament', {});
 });
 
+// Creating or joining a tournament takes the player out of the match queue,
+// so a search started before that is over once they are back in the lobby.
+function resetQueueControls(): void {
+  joinBtn.disabled = false;
+  queueStatus.textContent = '';
+  queueStatus.style.color = '';
+}
+
 leaveTournamentBtn.addEventListener('click', () => {
   socket.send('leave_tournament', {});
   tournamentLobby.classList.add('hidden');
   currentTournamentCode = '';
   lastTournamentState = null;
-  continueSent = false;
+  continueGate.reset();
   lobby.classList.remove('hidden');
+  resetQueueControls();
 });
 
 // Return to lobby from bracket (both Complete and pending buttons)
@@ -209,8 +229,9 @@ function returnToLobbyFromBracket(): void {
   championCelebration.classList.add('hidden');
   currentTournamentCode = '';
   lastTournamentState = null;
-  continueSent = false;
+  continueGate.reset();
   lobby.classList.remove('hidden');
+  resetQueueControls();
   socket.send('list_matches', {});
   startMatchListPolling();
 }
@@ -346,7 +367,7 @@ socket.on('game_start', (payload: GameStartPayload) => {
   tournamentLobby.classList.add('hidden');
   privateLobby.classList.add('hidden');
   inPrivateLobby = false;
-  continueSent = false; // Reset so next bracket view shows CONTINUE, not stale STARTING...
+  continueGate.reset(); // Reset so next bracket view shows CONTINUE, not stale STARTING...
   gameContainer.classList.remove('hidden');
   currentRoomId = payload.roomId;
   isSpectating = payload.isSpectator || false;
@@ -359,11 +380,11 @@ socket.on('game_start', (payload: GameStartPayload) => {
 
   // Destroy any existing Phaser instance to prevent leaks
   if (phaserGame) {
-    phaserGame.destroy(true);
-    phaserGame = null;
+    destroyGame();
     gameContainer.innerHTML = '';
   }
 
+  holdMessagesUntilSceneReady();
   phaserGame = new Phaser.Game({
     type: Phaser.AUTO,
     width: payload.arena.width,
@@ -395,8 +416,7 @@ socket.on('rematch_status', (payload: RematchStatusPayload) => {
     currentRoomId = '';
     isSpectating = false;
     if (phaserGame) {
-      phaserGame.destroy(true);
-      phaserGame = null;
+      destroyGame();
     }
     mobileHud.classList.add('hidden');
     gameContainer.innerHTML = '';
@@ -410,8 +430,7 @@ setOnPlayAgain(() => {
   currentRoomId = '';
   isSpectating = false;
   if (phaserGame) {
-    phaserGame.destroy(true);
-    phaserGame = null;
+    destroyGame();
   }
   gameContainer.classList.add('hidden');
   mobileHud.classList.add('hidden');
@@ -441,8 +460,7 @@ setOnLeaveSpectate(() => {
   isSpectating = false;
   currentRoomId = '';
   if (phaserGame) {
-    phaserGame.destroy(true);
-    phaserGame = null;
+    destroyGame();
   }
   gameContainer.classList.add('hidden');
   mobileHud.classList.add('hidden');
@@ -491,16 +509,15 @@ socket.on('game_end', (payload: GameEndPayload) => {
 });
 
 // --- Tournament socket listeners ---
-socket.on('tournament_cancelled', () => {
-  // Tournament was cancelled (a player left) — immediate cleanup for everyone.
-  // The server force-stops any active match, so we destroy everything here.
+// Leaves every tournament and game view for the lobby. The server ends any
+// active match before it cancels a tournament, so nothing is left running.
+function exitTournamentToLobby(message: string): void {
   currentTournamentCode = '';
   lastTournamentState = null;
-  continueSent = false;
+  continueGate.reset();
   // Destroy Phaser if a game is running
   if (phaserGame) {
-    phaserGame.destroy(true);
-    phaserGame = null;
+    destroyGame();
   }
 
   // Clean up all tournament & game UI
@@ -514,11 +531,19 @@ socket.on('tournament_cancelled', () => {
   gameContainer.classList.add('hidden');
   gameContainer.innerHTML = '';
   lobby.classList.remove('hidden');
-  lastResult.textContent = 'Tournament cancelled — a player left';
+  resetQueueControls();
+  lastResult.textContent = message;
   lastResult.style.color = '#f87171';
   setTimeout(() => { lastResult.textContent = ''; lastResult.style.color = ''; }, 4000);
   socket.send('list_matches', {});
   startMatchListPolling();
+}
+
+socket.on('tournament_cancelled', () => {
+  // A player who left has already gone back to the lobby; the server
+  // tells them too, which older pages rely on.
+  if (!currentTournamentCode) return;
+  exitTournamentToLobby('Tournament cancelled — a player left');
 });
 
 socket.on('tournament_created', (payload: TournamentCreatedPayload) => {
@@ -579,8 +604,7 @@ function updateTournamentUI(payload: TournamentStatePayload): void {
     if (payload.state === TournamentState.Complete) {
       // Ensure Phaser is cleaned up when tournament completes
       if (phaserGame) {
-        phaserGame.destroy(true);
-        phaserGame = null;
+        destroyGame();
         gameContainer.classList.add('hidden');
         gameContainer.innerHTML = '';
       }
@@ -655,7 +679,7 @@ function updateTournamentUI(payload: TournamentStatePayload): void {
         const isHost = myId === payload.hostId;
         if (isHost) {
           // If we already sent continue, keep showing "STARTING..." to avoid duplicate sends
-          if (continueSent) {
+          if (continueGate.pending(payload)) {
             bracketContinue.innerHTML = `
               <button class="bg-gradient-to-r from-[#00f5ff] to-[#00c8ff] text-black font-bold px-8 py-3 rounded-lg text-lg opacity-50 pointer-events-none cursor-not-allowed tracking-wider">
                 STARTING...
@@ -670,7 +694,7 @@ function updateTournamentUI(payload: TournamentStatePayload): void {
             const continueBtn = document.getElementById('bracket-continue-btn')!;
             continueBtn.addEventListener('click', () => {
               socket.send('continue_tournament', {});
-              continueSent = true;
+              continueGate.markSent(payload);
               continueBtn.textContent = 'STARTING...';
               continueBtn.classList.add('opacity-50', 'pointer-events-none');
             });
@@ -682,7 +706,7 @@ function updateTournamentUI(payload: TournamentStatePayload): void {
         }
       } else {
         // Match started or state advanced — reset the flag
-        continueSent = false;
+        continueGate.reset();
 
         // Check if there's an active match and we're NOT one of the players in it
         const myId = SocketManager.getInstance().myId;
@@ -939,8 +963,7 @@ pauseLeaveBtn.addEventListener('click', () => {
     isSpectating = false;
     currentRoomId = '';
     if (phaserGame) {
-      phaserGame.destroy(true);
-      phaserGame = null;
+      destroyGame();
     }
     gameContainer.classList.add('hidden');
     gameContainer.innerHTML = '';
@@ -959,19 +982,17 @@ pauseLeaveBtn.addEventListener('click', () => {
     }
   } else {
     if (currentTournamentCode) {
-      // Tournament: leaving a match means leaving the tournament entirely
-      // which cancels it for everyone. Server handles all cleanup via
-      // tournament_cancelled message, so just send leave_tournament.
+      // Tournament: leaving a match means leaving the tournament entirely,
+      // which cancels it for everyone.
       socket.send('leave_tournament', {});
-      // Don't do local cleanup — tournament_cancelled handler will handle it
+      exitTournamentToLobby('You left the tournament');
     } else {
       // Regular match: forfeit
       socket.send('leave_match', {});
       currentRoomId = '';
       isSpectating = false;
       if (phaserGame) {
-        phaserGame.destroy(true);
-        phaserGame = null;
+        destroyGame();
       }
       gameContainer.classList.add('hidden');
       gameContainer.innerHTML = '';
@@ -1017,8 +1038,42 @@ socket.on('welcome', (payload: { id: string }) => {
 
 // --- Connection status ---
 // --- Connection status (single consolidated handler) ---
+// The server ends a match, spectating, a lobby or a tournament spot as soon as
+// the connection drops, and a reconnect is a new player to it. Anything still
+// on screen from before is dead, so go back to the lobby and say why.
+socket.on('_reconnected', () => {
+  const wasPlaying = phaserGame !== null && !isSpectating;
+  const wasInTournament = currentTournamentCode !== '';
+  hidePauseMenu();
+  mobileHud.classList.add('hidden');
+  if (phaserGame) {
+    destroyGame();
+  }
+  gameContainer.classList.add('hidden');
+  gameContainer.innerHTML = '';
+  currentRoomId = '';
+  isSpectating = false;
+  currentTournamentCode = '';
+  lastTournamentState = null;
+  continueGate.reset();
+  inPrivateLobby = false;
+  tournamentBracket.classList.add('hidden');
+  tournamentLobby.classList.add('hidden');
+  championCelebration.classList.add('hidden');
+  privateLobby.classList.add('hidden');
+  lobby.classList.remove('hidden');
+  if (wasPlaying || wasInTournament) {
+    lastResult.textContent = wasPlaying
+      ? 'Connection lost. That match has ended.'
+      : 'Connection lost. You have left the tournament.';
+    lastResult.style.color = '#f87171';
+    setTimeout(() => { lastResult.textContent = ''; lastResult.style.color = ''; }, 5000);
+  }
+});
+
 socket.on('_connected', () => {
   queueStatus.textContent = '';
+  queueStatus.style.color = '';
   joinBtn.disabled = false;
   socket.send('list_matches', {});
   startMatchListPolling();
@@ -1045,6 +1100,26 @@ socket.on('_reconnect_failed', () => {
   queueStatus.style.color = '#f87171';
   joinBtn.disabled = false;
 });
+
+// --- Live stats (players online, games, queue) ---
+// The server renders the line as a small HTML fragment of numbers. It is only
+// polled while the lobby is on screen in a visible tab.
+const liveStats = document.getElementById('live-stats');
+const refreshLiveStats = createStatsPoller({
+  fetchStats: async () => {
+    // A request that hangs must not stop later polls.
+    const signal = typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(4000) : undefined;
+    const res = await fetch('/api/stats', { signal });
+    return res.ok ? res.text() : null;
+  },
+  shouldPoll: () => !!liveStats && !document.hidden && !lobby.classList.contains('hidden'),
+  render: (html) => { liveStats!.innerHTML = html; },
+});
+refreshLiveStats();
+window.setInterval(refreshLiveStats, 5000);
+document.addEventListener('visibilitychange', refreshLiveStats);
+// Refresh as soon as the lobby comes back instead of up to 5 s later.
+new MutationObserver(refreshLiveStats).observe(lobby, { attributes: true, attributeFilter: ['class'] });
 
 // --- Touch device: toggle control info panels ---
 if (isMobileDevice) {

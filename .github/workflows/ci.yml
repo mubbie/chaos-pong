@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: backend/go.mod
+          check-latest: true
+          cache-dependency-path: backend/go.sum
+      - run: go vet ./...
+      - run: go test -race -count=1 ./...
+
+  client:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: client
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: client/package-lock.json
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+
+  # Render deploys from the Dockerfile, so build it and check the server starts.
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: docker build -t chaos-pong .
+      - name: Start the image and check health
+        run: |
+          docker run -d --name pong -p 8080:8080 -e ALLOWED_ORIGINS=http://localhost:8080 chaos-pong
+          for _ in $(seq 1 30); do
+            if curl -fsS http://localhost:8080/api/health; then
+              echo
+              test "$(docker inspect -f '{{.Config.User}}' pong)" = app
+              curl -fsS -o /dev/null http://localhost:8080/
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs pong
+          exit 1

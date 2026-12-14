@@ -16,6 +16,13 @@ type ScoreCallback func(scorerID, scorerName string, p1Score, p2Score int)
 // GameEndCallback is called when the game finishes.
 type GameEndCallback func(roomID, winnerID, winnerName string, p1Score, p2Score int, stats MatchStats)
 
+// Result is how a match that was played to the end finished.
+type Result struct {
+	WinnerID, WinnerName string
+	P1Score, P2Score     int
+	Stats                MatchStats
+}
+
 // MatchStats tracks aggregate game statistics.
 type MatchStats struct {
 	LongestRally     int     `json:"longestRally"`
@@ -45,6 +52,8 @@ type GameRoom struct {
 	done      chan struct{}
 	stopped   bool // true once Stop() is called — prevents onEnd from firing
 	ended     bool // true once onEnd fires — prevents double-processing
+	result    Result
+	lastFrame chan struct{} // closed once the final state has been broadcast
 	broadcast func(state GameState)
 	onScore   ScoreCallback
 	onEnd     GameEndCallback
@@ -82,6 +91,7 @@ func NewGameRoom(
 		ID:         id,
 		Status:     StatusCountdown,
 		done:       make(chan struct{}),
+		lastFrame:  make(chan struct{}),
 		broadcast:  broadcast,
 		onScore:    onScore,
 		onEnd:      onEnd,
@@ -203,65 +213,9 @@ playing:
 				continue
 			}
 
-			r.paddleHitThisTick = false
-			r.updatePaddles(dt)
-			r.updateBall(dt)
-			r.checkWallCollisions()
-			r.checkShieldCollision()
-			r.checkPaddleCollisions()
-
-			// Process extra balls
-			for i := range r.ExtraBalls {
-				r.updateExtraBall(&r.ExtraBalls[i], dt)
-				r.checkExtraBallWalls(&r.ExtraBalls[i])
-				r.checkExtraBallPaddle(&r.ExtraBalls[i])
-			}
-			if r.scoreExtraBall() && r.checkWin() {
+			if r.advanceLocked(dt) {
 				r.finishLocked()
 				return
-			}
-
-			// Power-up tick: spawning + effect expiry
-			r.PowerUps.Tick(r.Tick, r.buildEffectContext)
-
-			// Clear extra balls if multi-ball effect has expired
-			if len(r.ExtraBalls) > 0 && !r.hasMultiBallEffect() {
-				r.ExtraBalls = nil
-			}
-
-			// Check power-up collection
-			if r.PowerUps.CheckCollection(r.Ball.X, r.Ball.Y, r.Ball.Size) {
-				collectedType := r.PowerUps.Spawned.Type
-				ctx := r.buildEffectContext(r.PowerUps.LastHitterID)
-				if ctx != nil {
-					r.PowerUps.Collect(ctx)
-					// Track power-up collection stats
-					if ctx.Collector.ID == r.Player1.ID {
-						r.Stats.P1PowerUps++
-					} else {
-						r.Stats.P2PowerUps++
-					}
-					// Spawn extra balls if multi-ball was collected
-					if collectedType == powerup.TypeMultiBall {
-						r.spawnExtraBalls()
-					}
-				} else {
-					// No valid collector (e.g. no one has hit the ball yet).
-					// Discard the power-up so it doesn't block future spawns.
-					r.PowerUps.DiscardSpawned()
-				}
-			}
-
-			scored, scoringSide := r.checkScoring()
-			if scored {
-				// Clear all power-up effects on score
-				r.PowerUps.OnScore(r.buildEffectContext)
-				r.handleScore(scoringSide)
-
-				if r.checkWin() {
-					r.finishLocked()
-					return
-				}
 			}
 
 			state := r.buildState()
@@ -274,6 +228,78 @@ playing:
 			return
 		}
 	}
+}
+
+// advanceLocked runs one physics tick with the room lock held. It returns
+// true when the match is over; the caller must then call finishLocked.
+func (r *GameRoom) advanceLocked(dt float64) bool {
+	// Power-ups change paddle heights (on collection, expiry and when a
+	// point clears them); a paddle that grows near a wall must not end the
+	// tick sticking out of the arena.
+	defer func() {
+		r.Player1.clampPaddle()
+		r.Player2.clampPaddle()
+	}()
+
+	r.paddleHitThisTick = false
+	r.updatePaddles(dt)
+	r.updateBall(dt)
+	r.checkWallCollisions()
+	r.checkShieldCollision()
+	r.checkPaddleCollisions()
+
+	// Process extra balls
+	for i := range r.ExtraBalls {
+		r.updateExtraBall(&r.ExtraBalls[i], dt)
+		r.checkExtraBallWalls(&r.ExtraBalls[i])
+		r.checkExtraBallPaddle(&r.ExtraBalls[i])
+	}
+	if r.scoreExtraBall() && r.checkWin() {
+		return true
+	}
+
+	// Power-up tick: spawning + effect expiry
+	r.PowerUps.Tick(r.Tick, r.buildEffectContext)
+
+	// Clear extra balls if multi-ball effect has expired
+	if len(r.ExtraBalls) > 0 && !r.hasMultiBallEffect() {
+		r.ExtraBalls = nil
+	}
+
+	// Check power-up collection
+	if r.PowerUps.CheckCollection(r.Ball.X, r.Ball.Y, r.Ball.Size) {
+		collectedType := r.PowerUps.Spawned.Type
+		ctx := r.buildEffectContext(r.PowerUps.LastHitterID)
+		if ctx != nil {
+			r.PowerUps.Collect(ctx)
+			// Track power-up collection stats
+			if ctx.Collector.ID == r.Player1.ID {
+				r.Stats.P1PowerUps++
+			} else {
+				r.Stats.P2PowerUps++
+			}
+			// Spawn extra balls if multi-ball was collected
+			if collectedType == powerup.TypeMultiBall {
+				r.spawnExtraBalls()
+			}
+		} else {
+			// No valid collector (e.g. no one has hit the ball yet).
+			// Discard the power-up so it doesn't block future spawns.
+			r.PowerUps.DiscardSpawned()
+		}
+	}
+
+	scored, scoringSide := r.checkScoring()
+	if scored {
+		// Clear all power-up effects on score
+		r.PowerUps.OnScore(r.buildEffectContext)
+		r.handleScore(scoringSide)
+
+		if r.checkWin() {
+			return true
+		}
+	}
+	return false
 }
 
 // A goal ends the rally and handleScore clears every extra ball.
@@ -347,17 +373,39 @@ func (r *GameRoom) checkWin() bool {
 
 // finishLocked consumes the room lock. Session callbacks can acquire the
 // manager lock while other goroutines hold it and request a room snapshot.
+//
+// The final state is sent before onEnd: onEnd frees the players, and one
+// who is put straight into another room must not then get this room's
+// last frame.
 func (r *GameRoom) finishLocked() {
-	state, stats, ended := r.buildState(), r.Stats, r.ended
-	r.mu.Unlock()
-	if ended && r.onEnd != nil {
-		winner := state.Player1
-		if state.Player2.Score > winner.Score {
-			winner = state.Player2
-		}
-		r.onEnd(r.ID, winner.ID, winner.Name, state.Player1.Score, state.Player2.Score, stats)
+	state, ended := r.buildState(), r.ended
+	winner := state.Player1
+	if state.Player2.Score > winner.Score {
+		winner = state.Player2
 	}
+	res := Result{winner.ID, winner.Name, state.Player1.Score, state.Player2.Score, r.Stats}
+	r.result = res
+	r.mu.Unlock()
 	r.broadcast(state)
+	close(r.lastFrame)
+	if ended && r.onEnd != nil {
+		r.onEnd(r.ID, res.WinnerID, res.WinnerName, res.P1Score, res.P2Score, res.Stats)
+	}
+}
+
+// Result reports how the match finished if it was played to the end, as
+// opposed to stopped. It waits for the final state to be broadcast, so
+// the caller can move the players on without that frame following them.
+// It must not be called from the broadcast function.
+func (r *GameRoom) Result() (Result, bool) {
+	r.mu.Lock()
+	ended := r.ended
+	r.mu.Unlock()
+	if !ended {
+		return Result{}, false
+	}
+	<-r.lastFrame
+	return r.result, true
 }
 
 // spawnExtraBalls creates 1-2 extra balls at center with random angles.
@@ -391,27 +439,34 @@ func (r *GameRoom) hasMultiBallEffect() bool {
 	return false
 }
 
+// wire rounds a coordinate or velocity to 1/100 px for the state frame.
+// Full float64 precision (e.g. 254.50002001999786) roughly doubles the
+// size of every number for no visible difference on the client.
+func wire(v float64) float64 {
+	return math.Round(v*100) / 100
+}
+
 // buildState constructs the GameState snapshot for broadcasting.
 func (r *GameRoom) buildState() GameState {
 	state := GameState{
 		Ball: BallState{
-			X:    r.Ball.X,
-			Y:    r.Ball.Y,
-			VX:   r.Ball.VX,
-			VY:   r.Ball.VY,
+			X:    wire(r.Ball.X),
+			Y:    wire(r.Ball.Y),
+			VX:   wire(r.Ball.VX),
+			VY:   wire(r.Ball.VY),
 			Size: r.Ball.Size,
 		},
 		Player1: PlayerState{
 			ID:           r.Player1.ID,
 			Name:         r.Player1.Name,
-			PaddleY:      r.Player1.Paddle.Y,
+			PaddleY:      wire(r.Player1.Paddle.Y),
 			PaddleHeight: r.Player1.Paddle.Height,
 			Score:        r.Player1.Score,
 		},
 		Player2: PlayerState{
 			ID:           r.Player2.ID,
 			Name:         r.Player2.Name,
-			PaddleY:      r.Player2.Paddle.Y,
+			PaddleY:      wire(r.Player2.Paddle.Y),
 			PaddleHeight: r.Player2.Paddle.Height,
 			Score:        r.Player2.Score,
 		},
@@ -442,8 +497,8 @@ func (r *GameRoom) buildState() GameState {
 	if r.PowerUps.Spawned != nil && r.PowerUps.Spawned.Active {
 		state.PowerUp = &PowerUpFieldState{
 			Type: int(r.PowerUps.Spawned.Type),
-			X:    r.PowerUps.Spawned.X,
-			Y:    r.PowerUps.Spawned.Y,
+			X:    wire(r.PowerUps.Spawned.X),
+			Y:    wire(r.PowerUps.Spawned.Y),
 		}
 	}
 
@@ -476,10 +531,10 @@ func (r *GameRoom) buildState() GameState {
 	// Extra balls
 	for _, eb := range r.ExtraBalls {
 		state.ExtraBalls = append(state.ExtraBalls, BallState{
-			X:    eb.X,
-			Y:    eb.Y,
-			VX:   eb.VX,
-			VY:   eb.VY,
+			X:    wire(eb.X),
+			Y:    wire(eb.Y),
+			VX:   wire(eb.VX),
+			VY:   wire(eb.VY),
 			Size: eb.Size,
 		})
 	}
@@ -572,6 +627,13 @@ func (r *GameRoom) TogglePause(playerID string) bool {
 	return true
 }
 
+// IsOver reports whether the match has finished or been stopped.
+func (r *GameRoom) IsOver() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.Status == StatusFinished || r.stopped
+}
+
 // IsPaused returns whether the game is currently paused.
 func (r *GameRoom) IsPaused() bool {
 	r.mu.Lock()
@@ -639,4 +701,17 @@ func (s PlayerSide) opposite() PlayerSide {
 		return SideRight
 	}
 	return SideLeft
+}
+
+// ForceFinish sets the score and ends the match on the next tick, as if the
+// final point had just been played. It exists for tests outside this package.
+func (r *GameRoom) ForceFinish(p1Score, p2Score int) {
+	r.mu.Lock()
+	r.Player1.Score, r.Player2.Score = p1Score, p2Score
+	if r.Status != StatusFinished && r.checkWin() {
+		r.stopped = true // stop the loop; finishLocked delivers the end
+		r.finishLocked()
+		return
+	}
+	r.mu.Unlock()
 }
