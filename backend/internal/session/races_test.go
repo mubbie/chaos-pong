@@ -197,6 +197,7 @@ func TestPanicInHandlerDoesNotWedgeLobby(t *testing.T) {
 // The health probe fails while the lobby is stuck.
 func TestHealthyReportsWedgedLobby(t *testing.T) {
 	h := newHarness(t)
+	h.manager.healthCacheTTL = 0
 	if !h.manager.Healthy(time.Second) {
 		t.Fatal("idle manager reported unhealthy")
 	}

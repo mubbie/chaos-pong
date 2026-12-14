@@ -3,6 +3,7 @@ package session
 import (
 	"log"
 	"math/rand"
+	"sync"
 	"time"
 
 	"github.com/mubbie/chaos-pong/backend/internal/game"
@@ -329,24 +330,80 @@ func (m *Manager) closePrivateLobbiesOf(hostID string) {
 
 // --- Liveness ---
 
-// Healthy reports whether every lock that guards the lobby can be taken
+// liveness tracks the probe that Healthy runs. At most one probe goroutine
+// exists at a time, so a wedged lock costs one blocked goroutine however
+// often the health endpoint is called.
+type liveness struct {
+	mu        sync.Mutex
+	probe     chan struct{} // closed when the running probe finishes; nil when none runs
+	started   time.Time     // when the running probe started
+	checkedAt time.Time     // when the cached result was taken
+	healthy   bool          // the cached result
+}
+
+// Healthy reports whether every lock that guards the lobby could be taken
 // within timeout. A handler stuck while holding one would leave matchmaking
 // frozen while the process still answered HTTP; this lets the health check
 // see it so the platform restarts the server.
+//
+// A background probe takes each lock in turn the normal way, waiting in
+// line with everyone else, so a busy lobby is never mistaken for a stuck
+// one. Callers only wait for that probe: the lobby is reported unhealthy
+// when it has not finished within timeout of starting. A result is reused
+// for healthCacheTTL, so requests to the health endpoint, which anyone can
+// send, do not keep taking the lobby's locks.
 func (m *Manager) Healthy(timeout time.Duration) bool {
-	deadline := time.Now().Add(timeout)
-	locks := []interface {
-		TryLock() bool
-		Unlock()
-	}{&m.lobbyMu, &m.mu, &m.specMu, &m.rematchMu, &m.privateMu, &m.tauntMu}
-	for _, l := range locks {
-		for !l.TryLock() {
-			if time.Now().After(deadline) {
-				return false
-			}
-			time.Sleep(time.Millisecond)
-		}
+	l := &m.health
+	l.mu.Lock()
+	if !l.checkedAt.IsZero() && time.Since(l.checkedAt) < m.healthCacheTTL {
+		healthy := l.healthy
+		l.mu.Unlock()
+		return healthy
+	}
+	if l.probe == nil {
+		l.probe, l.started = make(chan struct{}), time.Now()
+		go m.probeLocks(l.probe)
+	}
+	done, deadline := l.probe, l.started.Add(timeout)
+	l.mu.Unlock()
+
+	healthy := finishedBy(done, deadline)
+
+	l.mu.Lock()
+	l.healthy, l.checkedAt = healthy, time.Now()
+	l.mu.Unlock()
+	return healthy
+}
+
+// finishedBy waits until done is closed or deadline passes, and reports
+// whether done was closed.
+func finishedBy(done <-chan struct{}, deadline time.Time) bool {
+	select {
+	case <-done:
+		return true
+	default:
+	}
+	timer := time.NewTimer(time.Until(deadline))
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
+// probeLocks takes and releases every lobby lock, one at a time so it can
+// never take part in a deadlock, then closes done.
+func (m *Manager) probeLocks(done chan struct{}) {
+	m.hook("health:probe")
+	for _, l := range []sync.Locker{&m.lobbyMu, &m.mu, &m.specMu, &m.rematchMu, &m.privateMu, &m.tauntMu} {
+		l.Lock()
+		//lint:ignore SA2001 taking the lock is the check
 		l.Unlock()
 	}
-	return true
+	m.health.mu.Lock()
+	m.health.probe = nil
+	m.health.mu.Unlock()
+	close(done)
 }

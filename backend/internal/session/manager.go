@@ -48,6 +48,11 @@ type Manager struct {
 	// testHook, when set, is called at named points where concurrent
 	// requests used to interleave badly, so tests can widen those windows.
 	testHook func(point string)
+
+	// health is the state of the liveness probe behind Healthy, and
+	// healthCacheTTL how long one result is reused.
+	health         liveness
+	healthCacheTTL time.Duration
 }
 
 func (m *Manager) hook(point string) {
@@ -172,6 +177,7 @@ func NewManager(hub *ws.Hub, queue *matchmaking.Queue) *Manager {
 		spectatorReactionCooldowns: make(map[string]time.Time),
 		tournamentMgr:              tournament.NewManager(),
 		privateLobbies:             make(map[string]*PrivateLobby),
+		healthCacheTTL:             time.Second,
 	}
 }
 
