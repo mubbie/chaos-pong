@@ -221,3 +221,29 @@ func TestLeaverIsToldTournamentIsCancelled(t *testing.T) {
 		t.Fatalf("leaver still in room %q, tournament %q", c.GetRoomID(), c.GetTournamentID())
 	}
 }
+
+// A room sends each frame after releasing its lock, so a frame can be sent
+// after a player has left the room and started another match. It must not
+// reach them, nor a spectator who has stopped watching.
+func TestRoomFramesOnlyReachClientsStillInTheRoom(t *testing.T) {
+	h := newHarness(t)
+	newClient := func(id, room string) *ws.Client {
+		c := &ws.Client{ID: id, Send: make(chan []byte, 4)}
+		c.SetRoomID(room)
+		return c
+	}
+	stays, left := newClient("stays", "r1"), newClient("left", "r1")
+	watching, stopped := newClient("watching", "spec:r1"), newClient("stopped", "spec:r1")
+	h.manager.addSpectator("r1", watching)
+	h.manager.addSpectator("r1", stopped)
+	send := h.manager.roomBroadcast("r1", stays, left)
+
+	left.SetRoomID("r2")
+	stopped.SetRoomID("spec:r2")
+	send(game.GameState{})
+	for c, want := range map[*ws.Client]int{stays: 1, watching: 1, left: 0, stopped: 0} {
+		if got := len(c.Send); got != want {
+			t.Errorf("%s got %d frames, want %d", c.ID, got, want)
+		}
+	}
+}

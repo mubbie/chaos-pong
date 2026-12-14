@@ -84,6 +84,21 @@ func (c *Client) SafeSendRaw(data []byte) {
 	}
 }
 
+// SendRawInRoom enqueues pre-marshalled data only while the client is in
+// roomID. The check and the send happen under one lock, so data is either
+// queued before the client leaves the room or not at all.
+func (c *Client) SendRawInRoom(roomID string, data []byte) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed || c.RoomID != roomID {
+		return
+	}
+	select {
+	case c.Send <- data:
+	default:
+	}
+}
+
 // Close marks the client as closed and closes the Send channel.
 // Safe to call multiple times.
 func (c *Client) Close() {

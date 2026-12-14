@@ -1016,16 +1016,8 @@ func (m *Manager) createTournamentRoom(t *tournament.Tournament, p1, p2 tourname
 
 	log.Printf("[tournament] creating room %s for %q vs %q (tournament %s)", roomID, p1.Name, p2.Name, t.Code)
 
-	broadcast := func(state game.GameState) {
-		data, err := ws.MarshalEnvelope("game_state", state)
-		if err != nil {
-			return
-		}
-		c1.SafeSendRaw(data)
-		c2.SafeSendRaw(data)
-		// Also send to spectators (waiting tournament players)
-		m.eachSpectator(roomID, func(spec *ws.Client) { spec.SafeSendRaw(data) })
-	}
+	// Waiting tournament players watch as spectators.
+	broadcast := m.roomBroadcast(roomID, c1, c2)
 
 	onScore := func(scorerID, scorerName string, p1Score, p2Score int) {
 		payload := scoreUpdatePayload{
@@ -1691,6 +1683,22 @@ func (m *Manager) matchQueued() {
 	}
 }
 
+// roomBroadcast returns the function a room calls with each new state, to
+// send it to the room's players and spectators. The room sends a frame
+// after releasing its lock, by which time a player may have left and
+// joined another match, so it only goes to clients still in this room.
+func (m *Manager) roomBroadcast(roomID string, c1, c2 *ws.Client) func(game.GameState) {
+	return func(state game.GameState) {
+		data, err := ws.MarshalEnvelope("game_state", state)
+		if err != nil {
+			return
+		}
+		c1.SendRawInRoom(roomID, data)
+		c2.SendRawInRoom(roomID, data)
+		m.eachSpectator(roomID, func(spec *ws.Client) { spec.SendRawInRoom("spec:"+roomID, data) })
+	}
+}
+
 // startRoom creates and runs a public or private match between two
 // connected players. Callers hold lobbyMu.
 func (m *Manager) startRoom(c1, c2 *ws.Client, name1, name2 string, scoreToWin int) {
@@ -1698,17 +1706,7 @@ func (m *Manager) startRoom(c1, c2 *ws.Client, name1, name2 string, scoreToWin i
 
 	log.Printf("[manager] creating room %s: %q vs %q (scoreToWin=%d)", roomID, name1, name2, scoreToWin)
 
-	// Broadcast callback — sends game state to both players and spectators.
-	// Uses SafeSendRaw to avoid panic on closed channel after disconnect.
-	broadcast := func(state game.GameState) {
-		data, err := ws.MarshalEnvelope("game_state", state)
-		if err != nil {
-			return
-		}
-		c1.SafeSendRaw(data)
-		c2.SafeSendRaw(data)
-		m.eachSpectator(roomID, func(spec *ws.Client) { spec.SafeSendRaw(data) })
-	}
+	broadcast := m.roomBroadcast(roomID, c1, c2)
 
 	// Score callback
 	onScore := func(scorerID, scorerName string, p1Score, p2Score int) {
