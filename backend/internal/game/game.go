@@ -16,6 +16,13 @@ type ScoreCallback func(scorerID, scorerName string, p1Score, p2Score int)
 // GameEndCallback is called when the game finishes.
 type GameEndCallback func(roomID, winnerID, winnerName string, p1Score, p2Score int, stats MatchStats)
 
+// Result is how a match that was played to the end finished.
+type Result struct {
+	WinnerID, WinnerName string
+	P1Score, P2Score     int
+	Stats                MatchStats
+}
+
 // MatchStats tracks aggregate game statistics.
 type MatchStats struct {
 	LongestRally     int     `json:"longestRally"`
@@ -45,6 +52,8 @@ type GameRoom struct {
 	done      chan struct{}
 	stopped   bool // true once Stop() is called — prevents onEnd from firing
 	ended     bool // true once onEnd fires — prevents double-processing
+	result    Result
+	lastFrame chan struct{} // closed once the final state has been broadcast
 	broadcast func(state GameState)
 	onScore   ScoreCallback
 	onEnd     GameEndCallback
@@ -82,6 +91,7 @@ func NewGameRoom(
 		ID:         id,
 		Status:     StatusCountdown,
 		done:       make(chan struct{}),
+		lastFrame:  make(chan struct{}),
 		broadcast:  broadcast,
 		onScore:    onScore,
 		onEnd:      onEnd,
@@ -368,16 +378,34 @@ func (r *GameRoom) checkWin() bool {
 // who is put straight into another room must not then get this room's
 // last frame.
 func (r *GameRoom) finishLocked() {
-	state, stats, ended := r.buildState(), r.Stats, r.ended
+	state, ended := r.buildState(), r.ended
+	winner := state.Player1
+	if state.Player2.Score > winner.Score {
+		winner = state.Player2
+	}
+	res := Result{winner.ID, winner.Name, state.Player1.Score, state.Player2.Score, r.Stats}
+	r.result = res
 	r.mu.Unlock()
 	r.broadcast(state)
+	close(r.lastFrame)
 	if ended && r.onEnd != nil {
-		winner := state.Player1
-		if state.Player2.Score > winner.Score {
-			winner = state.Player2
-		}
-		r.onEnd(r.ID, winner.ID, winner.Name, state.Player1.Score, state.Player2.Score, stats)
+		r.onEnd(r.ID, res.WinnerID, res.WinnerName, res.P1Score, res.P2Score, res.Stats)
 	}
+}
+
+// Result reports how the match finished if it was played to the end, as
+// opposed to stopped. It waits for the final state to be broadcast, so
+// the caller can move the players on without that frame following them.
+// It must not be called from the broadcast function.
+func (r *GameRoom) Result() (Result, bool) {
+	r.mu.Lock()
+	ended := r.ended
+	r.mu.Unlock()
+	if !ended {
+		return Result{}, false
+	}
+	<-r.lastFrame
+	return r.result, true
 }
 
 // spawnExtraBalls creates 1-2 extra balls at center with random angles.
@@ -680,7 +708,7 @@ func (s PlayerSide) opposite() PlayerSide {
 func (r *GameRoom) ForceFinish(p1Score, p2Score int) {
 	r.mu.Lock()
 	r.Player1.Score, r.Player2.Score = p1Score, p2Score
-	if r.checkWin() {
+	if r.Status != StatusFinished && r.checkWin() {
 		r.stopped = true // stop the loop; finishLocked delivers the end
 		r.finishLocked()
 		return

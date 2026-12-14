@@ -72,3 +72,21 @@ func TestFinalStateBroadcastBeforeEnd(t *testing.T) {
 		t.Fatalf("events %v, want [state end]", events)
 	}
 }
+
+func TestResultOnlyForPlayedMatches(t *testing.T) {
+	stopped := testRoom()
+	stopped.Stop()
+	if _, ok := stopped.Result(); ok {
+		t.Fatal("a stopped match has no result")
+	}
+	r := testRoom()
+	if _, ok := r.Result(); ok {
+		t.Fatal("a match in progress has no result")
+	}
+	r.ForceFinish(2, 5)
+	res, ok := r.Result()
+	if !ok || res.WinnerID != "right" || res.P1Score != 2 || res.P2Score != 5 {
+		t.Fatalf("Result() = %+v, %v", res, ok)
+	}
+	r.ForceFinish(2, 5) // a second finish is ignored
+}

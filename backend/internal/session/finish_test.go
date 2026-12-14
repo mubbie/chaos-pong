@@ -1,6 +1,8 @@
 package session
 
 import (
+	"encoding/json"
+	"slices"
 	"testing"
 	"time"
 
@@ -73,6 +75,80 @@ func TestLeaveTournamentAsMatchEndsSendsOneGameEnd(t *testing.T) {
 	}
 	if count(got, "tournament_cancelled") != 1 {
 		t.Fatalf("player was not told the tournament was cancelled: %v", got)
+	}
+}
+
+// When a tournament is cancelled just after its active match ended on its
+// own, everyone is out of the match and has its game_end before they are
+// told the tournament is over, so they can queue again straight away.
+func TestLeaveTournamentAfterMatchEndsFreesPlayersFirst(t *testing.T) {
+	h := newHarness(t)
+	code, conns, ids := startedTournament(h)
+	tour := h.manager.tournamentMgr.Get(code)
+	p1, p2, _ := tour.GetCurrentMatch()
+	p1Conn, leaver := -1, -1
+	for i, id := range ids {
+		switch {
+		case id == p1.ClientID:
+			p1Conn = i
+		case id != p2.ClientID && leaver == -1:
+			leaver = i
+		}
+	}
+	h.send(conns[0], "continue_tournament", nil)
+	eventually(t, "tournament match did not start", func() bool { return tour.GetActiveRoomID() != "" })
+	room := h.manager.GetRoom(tour.GetActiveRoomID())
+	h.read(conns[p1Conn], "game_start", nil)
+
+	h.manager.lobbyMu.Lock()
+	ended := make(chan struct{})
+	go func() {
+		room.ForceFinish(game.WinScore, 0)
+		close(ended)
+	}()
+	eventually(t, "room did not finish", room.IsOver)
+	h.manager.handleLeaveTournament(h.hub.GetClient(ids[leaver]))
+	for i, id := range ids {
+		if rid := h.hub.GetClient(id).GetRoomID(); rid != "" {
+			t.Errorf("participant %d still in room %q after the tournament was cancelled", i, rid)
+		}
+	}
+	// The player answers tournament_cancelled by queueing before the
+	// room's own end-of-match callback gets the lobby.
+	h.manager.handleJoinQueue(h.hub.GetClient(p1.ClientID), json.RawMessage(`{"name":"P1"}`))
+	h.manager.lobbyMu.Unlock()
+	<-ended
+
+	var got []string
+	var end gameEndPayload
+	for {
+		conns[p1Conn].SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+		var env ws.Envelope
+		if err := conns[p1Conn].ReadJSON(&env); err != nil {
+			break
+		}
+		if env.Type == "game_state" {
+			continue
+		}
+		got = append(got, env.Type)
+		switch env.Type {
+		case "game_end":
+			if err := json.Unmarshal(env.Payload, &end); err != nil {
+				t.Fatal(err)
+			}
+		case "error":
+			t.Errorf("queueing after tournament_cancelled failed: %s", env.Payload)
+		}
+	}
+	if count(got, "game_end") != 1 || count(got, "tournament_cancelled") != 1 ||
+		slices.Index(got, "game_end") > slices.Index(got, "tournament_cancelled") {
+		t.Fatalf("want one game_end, then tournament_cancelled; got %v", got)
+	}
+	if end.IsForfeit || end.WinnerID != p1.ClientID || end.FinalScore.Player1 != game.WinScore || end.Stats == nil {
+		t.Errorf("game_end does not carry the match result: %+v", end)
+	}
+	if h.manager.QueueSize() != 1 {
+		t.Errorf("queue has %d players, want 1", h.manager.QueueSize())
 	}
 }
 

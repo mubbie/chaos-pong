@@ -1252,15 +1252,15 @@ func (m *Manager) handleLeaveTournament(client *ws.Client) {
 	if state != tournament.StateLobby && state != tournament.StateComplete {
 		log.Printf("[tournament] %s cancelled: %s left (state=%d)", code, client.ID, state)
 
-		// Force-stop any active match. A match that has already ended on its
-		// own is left to its end-of-match callback, which is waiting for
-		// lobbyMu and reports the real result; finishing it here as well
-		// would send its players a second game_end.
+		// End any active match first, so its players and spectators have
+		// game_end and are out of the room before tournament_cancelled
+		// tells them they can play again. A match that is still going is
+		// stopped as a forfeit. One that has just ended on its own is
+		// finished here with its real result; its end-of-match callback,
+		// waiting for lobbyMu, then finds the room gone and does nothing.
 		activeRoom := t.GetActiveRoomID()
-		if room := m.GetRoom(activeRoom); activeRoom != "" && room != nil && room.Stop() {
+		if room := m.GetRoom(activeRoom); activeRoom != "" && room != nil {
 			t.SetActiveRoomID("")
-
-			// Send game_end (forfeit) to both players in the match
 			var players []*ws.Client
 			p1ID, p2ID := room.GetPlayerIDs()
 			for _, pid := range []string{p1ID, p2ID} {
@@ -1268,10 +1268,20 @@ func (m *Manager) handleLeaveTournament(client *ws.Client) {
 					players = append(players, pc)
 				}
 			}
-			m.finishRoom(activeRoom, players, gameEndPayload{
-				RoomID:    activeRoom,
-				IsForfeit: true,
-			}, false)
+			if room.Stop() {
+				m.finishRoom(activeRoom, players, gameEndPayload{
+					RoomID:    activeRoom,
+					IsForfeit: true,
+				}, false)
+			} else if res, ok := room.Result(); ok {
+				m.finishRoom(activeRoom, players, gameEndPayload{
+					WinnerID:   res.WinnerID,
+					WinnerName: res.WinnerName,
+					FinalScore: finalScore{Player1: res.P1Score, Player2: res.P2Score},
+					RoomID:     activeRoom,
+					Stats:      &res.Stats,
+				}, true)
+			}
 		}
 
 		// Clear the leaving player's tournament ID
