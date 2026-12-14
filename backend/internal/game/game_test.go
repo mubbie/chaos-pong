@@ -57,3 +57,18 @@ func TestForfeitOnlyOnce(t *testing.T) {
 		t.Fatal("duplicate forfeit")
 	}
 }
+
+// The final state goes out before the end-of-match callback, which frees
+// the players: one who has moved on to another room by then must not get a
+// frame from this one.
+func TestFinalStateBroadcastBeforeEnd(t *testing.T) {
+	var events []string
+	r := NewGameRoom("test", PlayerInfo{ID: "left"}, PlayerInfo{ID: "right"},
+		func(GameState) { events = append(events, "state") }, nil,
+		func(string, string, string, int, int, MatchStats) { events = append(events, "end") },
+		WithScoreToWin(5))
+	r.ForceFinish(5, 0)
+	if len(events) != 2 || events[0] != "state" || events[1] != "end" {
+		t.Fatalf("events %v, want [state end]", events)
+	}
+}

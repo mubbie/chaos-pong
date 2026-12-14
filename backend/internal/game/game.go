@@ -363,9 +363,14 @@ func (r *GameRoom) checkWin() bool {
 
 // finishLocked consumes the room lock. Session callbacks can acquire the
 // manager lock while other goroutines hold it and request a room snapshot.
+//
+// The final state is sent before onEnd: onEnd frees the players, and one
+// who is put straight into another room must not then get this room's
+// last frame.
 func (r *GameRoom) finishLocked() {
 	state, stats, ended := r.buildState(), r.Stats, r.ended
 	r.mu.Unlock()
+	r.broadcast(state)
 	if ended && r.onEnd != nil {
 		winner := state.Player1
 		if state.Player2.Score > winner.Score {
@@ -373,7 +378,6 @@ func (r *GameRoom) finishLocked() {
 		}
 		r.onEnd(r.ID, winner.ID, winner.Name, state.Player1.Score, state.Player2.Score, stats)
 	}
-	r.broadcast(state)
 }
 
 // spawnExtraBalls creates 1-2 extra balls at center with random angles.
