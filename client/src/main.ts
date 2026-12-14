@@ -2,7 +2,7 @@ import Phaser from 'phaser';
 import { SocketManager } from './network/socket';
 import { createStatsPoller } from './network/stats';
 import { SynthAudio } from './audio/SynthAudio';
-import { GameScene, setOnLeaveSpectate, setOnPauseChanged } from './scenes/GameScene';
+import { GameScene, holdMessagesUntilSceneReady, setOnLeaveSpectate, setOnPauseChanged } from './scenes/GameScene';
 import { GameOverScene, setOnPlayAgain } from './scenes/GameOverScene';
 import type { GameStartPayload, QueueStatusPayload, ErrorPayload, RematchStatusPayload, MatchListPayload, GameEndPayload, TournamentCreatedPayload, TournamentStatePayload, BracketMatchInfo, PrivateLobbyCreatedPayload } from './types/messages';
 import { TournamentState } from './types/messages';
@@ -367,6 +367,7 @@ socket.on('game_start', (payload: GameStartPayload) => {
     gameContainer.innerHTML = '';
   }
 
+  holdMessagesUntilSceneReady();
   phaserGame = new Phaser.Game({
     type: Phaser.AUTO,
     width: payload.arena.width,

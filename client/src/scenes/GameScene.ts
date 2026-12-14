@@ -3,11 +3,21 @@ import { SocketManager } from '../network/socket';
 import { SynthAudio } from '../audio/SynthAudio';
 import { showsForfeitWin } from './endText';
 import { subscribeForScene } from '../network/subscribe';
+import { EarlyMessages } from '../network/earlyMessages';
 import type { GameStartPayload, GameStatePayload, GameEndPayload, PowerUpFieldState, TauntBroadcastPayload, SpectatorReactionBroadcast } from '../types/messages';
 import { GameStatus, PowerUpType, POWERUP_NAMES, POWERUP_COLORS, TAUNT_EMOJIS, REACTION_EMOJIS } from '../types/messages';
 
 // Callback set by main.ts to handle spectator leaving
 export let onLeaveSpectate: (() => void) | null = null;
+
+// game_end and spectator_info can arrive right after game_start, before
+// Phaser has booted and create() has subscribed.
+const earlyMessages = new EarlyMessages(['game_end', 'spectator_info']);
+
+/** Called by main.ts on game_start, before the game scene is created. */
+export function holdMessagesUntilSceneReady(): void {
+  earlyMessages.start(SocketManager.getInstance());
+}
 export function setOnLeaveSpectate(cb: () => void): void {
   onLeaveSpectate = cb;
 }
@@ -503,6 +513,7 @@ export class GameScene extends Phaser.Scene {
       this.p2ScoreText.setText(info.p2Score.toString());
     };
     // Removed on shutdown and when main.ts destroys the Phaser game.
+    const missed = earlyMessages.take();
     this.unsubscribe = subscribeForScene(socket, this.events, {
       game_state: this.onGameState,
       game_end: this.onGameEnd,
@@ -510,6 +521,15 @@ export class GameScene extends Phaser.Scene {
       spectator_reaction: this.onSpectatorReaction,
       spectator_info: onSpectatorInfo,
     });
+    // Replay what arrived while Phaser was booting, once this frame is done.
+    if (missed.length > 0) {
+      this.time.delayedCall(0, () => {
+        for (const msg of missed) {
+          if (msg.type === 'game_end') this.onGameEnd(msg.payload as GameEndPayload);
+          else if (msg.type === 'spectator_info') onSpectatorInfo(msg.payload as Parameters<typeof onSpectatorInfo>[0]);
+        }
+      });
+    }
 
     this.events.once('destroy', () => {
       this.sceneActive = false;
