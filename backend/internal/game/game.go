@@ -203,65 +203,9 @@ playing:
 				continue
 			}
 
-			r.paddleHitThisTick = false
-			r.updatePaddles(dt)
-			r.updateBall(dt)
-			r.checkWallCollisions()
-			r.checkShieldCollision()
-			r.checkPaddleCollisions()
-
-			// Process extra balls
-			for i := range r.ExtraBalls {
-				r.updateExtraBall(&r.ExtraBalls[i], dt)
-				r.checkExtraBallWalls(&r.ExtraBalls[i])
-				r.checkExtraBallPaddle(&r.ExtraBalls[i])
-			}
-			if r.scoreExtraBall() && r.checkWin() {
+			if r.advanceLocked(dt) {
 				r.finishLocked()
 				return
-			}
-
-			// Power-up tick: spawning + effect expiry
-			r.PowerUps.Tick(r.Tick, r.buildEffectContext)
-
-			// Clear extra balls if multi-ball effect has expired
-			if len(r.ExtraBalls) > 0 && !r.hasMultiBallEffect() {
-				r.ExtraBalls = nil
-			}
-
-			// Check power-up collection
-			if r.PowerUps.CheckCollection(r.Ball.X, r.Ball.Y, r.Ball.Size) {
-				collectedType := r.PowerUps.Spawned.Type
-				ctx := r.buildEffectContext(r.PowerUps.LastHitterID)
-				if ctx != nil {
-					r.PowerUps.Collect(ctx)
-					// Track power-up collection stats
-					if ctx.Collector.ID == r.Player1.ID {
-						r.Stats.P1PowerUps++
-					} else {
-						r.Stats.P2PowerUps++
-					}
-					// Spawn extra balls if multi-ball was collected
-					if collectedType == powerup.TypeMultiBall {
-						r.spawnExtraBalls()
-					}
-				} else {
-					// No valid collector (e.g. no one has hit the ball yet).
-					// Discard the power-up so it doesn't block future spawns.
-					r.PowerUps.DiscardSpawned()
-				}
-			}
-
-			scored, scoringSide := r.checkScoring()
-			if scored {
-				// Clear all power-up effects on score
-				r.PowerUps.OnScore(r.buildEffectContext)
-				r.handleScore(scoringSide)
-
-				if r.checkWin() {
-					r.finishLocked()
-					return
-				}
 			}
 
 			state := r.buildState()
@@ -274,6 +218,78 @@ playing:
 			return
 		}
 	}
+}
+
+// advanceLocked runs one physics tick with the room lock held. It returns
+// true when the match is over; the caller must then call finishLocked.
+func (r *GameRoom) advanceLocked(dt float64) bool {
+	// Power-ups change paddle heights (on collection, expiry and when a
+	// point clears them); a paddle that grows near a wall must not end the
+	// tick sticking out of the arena.
+	defer func() {
+		r.Player1.clampPaddle()
+		r.Player2.clampPaddle()
+	}()
+
+	r.paddleHitThisTick = false
+	r.updatePaddles(dt)
+	r.updateBall(dt)
+	r.checkWallCollisions()
+	r.checkShieldCollision()
+	r.checkPaddleCollisions()
+
+	// Process extra balls
+	for i := range r.ExtraBalls {
+		r.updateExtraBall(&r.ExtraBalls[i], dt)
+		r.checkExtraBallWalls(&r.ExtraBalls[i])
+		r.checkExtraBallPaddle(&r.ExtraBalls[i])
+	}
+	if r.scoreExtraBall() && r.checkWin() {
+		return true
+	}
+
+	// Power-up tick: spawning + effect expiry
+	r.PowerUps.Tick(r.Tick, r.buildEffectContext)
+
+	// Clear extra balls if multi-ball effect has expired
+	if len(r.ExtraBalls) > 0 && !r.hasMultiBallEffect() {
+		r.ExtraBalls = nil
+	}
+
+	// Check power-up collection
+	if r.PowerUps.CheckCollection(r.Ball.X, r.Ball.Y, r.Ball.Size) {
+		collectedType := r.PowerUps.Spawned.Type
+		ctx := r.buildEffectContext(r.PowerUps.LastHitterID)
+		if ctx != nil {
+			r.PowerUps.Collect(ctx)
+			// Track power-up collection stats
+			if ctx.Collector.ID == r.Player1.ID {
+				r.Stats.P1PowerUps++
+			} else {
+				r.Stats.P2PowerUps++
+			}
+			// Spawn extra balls if multi-ball was collected
+			if collectedType == powerup.TypeMultiBall {
+				r.spawnExtraBalls()
+			}
+		} else {
+			// No valid collector (e.g. no one has hit the ball yet).
+			// Discard the power-up so it doesn't block future spawns.
+			r.PowerUps.DiscardSpawned()
+		}
+	}
+
+	scored, scoringSide := r.checkScoring()
+	if scored {
+		// Clear all power-up effects on score
+		r.PowerUps.OnScore(r.buildEffectContext)
+		r.handleScore(scoringSide)
+
+		if r.checkWin() {
+			return true
+		}
+	}
+	return false
 }
 
 // A goal ends the rally and handleScore clears every extra ball.

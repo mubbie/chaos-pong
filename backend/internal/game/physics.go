@@ -11,27 +11,19 @@ import (
 func (r *GameRoom) updatePaddles(dt float64) {
 	movePaddle := func(p *Player, dt float64) {
 		// Frozen players cannot move
-		if p.Frozen {
-			return
-		}
+		if !p.Frozen {
+			dir := float64(p.Input)
 
-		dir := float64(p.Input)
+			// Reversed controls: negate direction
+			if p.Reversed {
+				dir = -dir
+			}
 
-		// Reversed controls: negate direction
-		if p.Reversed {
-			dir = -dir
+			p.Paddle.Y += dir * PaddleSpeed * dt
 		}
-
-		p.Paddle.Y += dir * PaddleSpeed * dt
-
-		// Clamp to arena bounds (uses current effective paddle height)
-		halfH := p.Paddle.Height / 2
-		if p.Paddle.Y-halfH < 0 {
-			p.Paddle.Y = halfH
-		}
-		if p.Paddle.Y+halfH > ArenaHeight {
-			p.Paddle.Y = ArenaHeight - halfH
-		}
+		// Clamp even when frozen: a paddle that grew near a wall must not
+		// stick out of the arena.
+		p.clampPaddle()
 	}
 
 	movePaddle(r.Player1, dt)
@@ -42,6 +34,17 @@ func (r *GameRoom) updatePaddles(dt float64) {
 	r.Stats.P2PaddleDistance += math.Abs(r.Player2.Paddle.Y - r.prevP2Y)
 	r.prevP1Y = r.Player1.Paddle.Y
 	r.prevP2Y = r.Player2.Paddle.Y
+}
+
+// clampPaddle keeps the paddle inside the arena at its current height.
+func (p *Player) clampPaddle() {
+	halfH := p.Paddle.Height / 2
+	if p.Paddle.Y-halfH < 0 {
+		p.Paddle.Y = halfH
+	}
+	if p.Paddle.Y+halfH > ArenaHeight {
+		p.Paddle.Y = ArenaHeight - halfH
+	}
 }
 
 // updateBall moves the ball based on velocity and dt.
