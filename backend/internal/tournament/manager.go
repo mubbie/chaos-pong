@@ -45,12 +45,23 @@ func (m *Manager) Remove(code string) {
 	delete(m.tournaments, code)
 }
 
-// FindByPlayer finds the tournament code a player is in.
+// RemoveTournament deletes t if it is still registered under its code.
+func (m *Manager) RemoveTournament(t *Tournament) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.tournaments[t.Code] == t {
+		delete(m.tournaments, t.Code)
+	}
+}
+
+// FindByPlayer finds the code of the unfinished tournament a player is in.
+// Finished tournaments stay registered for a while so their result can be
+// shown, and by then the player may have joined another one.
 func (m *Manager) FindByPlayer(clientID string) string {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	for code, t := range m.tournaments {
-		if t.HasParticipant(clientID) {
+		if t.GetState() != StateComplete && t.HasParticipant(clientID) {
 			return code
 		}
 	}
