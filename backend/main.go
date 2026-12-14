@@ -41,16 +41,30 @@ func main() {
 
 	<-done
 	log.Println("Shutting down server...")
+	shutdown(srv, hub, 10*time.Second)
+	log.Println("Server stopped")
+}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+// shutdown stops accepting connections and sends every player away, taking
+// at most timeout, well inside the platform's grace period.
+//
+// srv.Shutdown does not touch upgraded WebSocket connections, so they are
+// closed with "going away" so browsers reconnect (to the new instance
+// during a deploy) instead of seeing an abnormal closure. That runs
+// alongside srv.Shutdown rather than after it: Shutdown waits up to five
+// seconds for connections that have not sent a request yet, such as a
+// browser's preconnect, and players would sit on a frozen match until then.
+func shutdown(srv *http.Server, hub *ws.Hub, timeout time.Duration) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		hub.CloseAll(min(5*time.Second, timeout))
+	}()
 	if err := srv.Shutdown(ctx); err != nil {
 		log.Printf("Shutdown error: %v", err)
 	}
-	// Shutdown does not touch upgraded WebSocket connections. Close them
-	// with "going away" so browsers reconnect (to the new instance during a
-	// deploy) instead of seeing an abnormal closure.
-	hub.CloseAll(5 * time.Second)
-	log.Println("Server stopped")
+	<-closed
 }
