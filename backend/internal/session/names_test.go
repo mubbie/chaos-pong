@@ -100,6 +100,44 @@ func TestCleanNameLongFirstCharacter(t *testing.T) {
 	}
 }
 
+// longestMarkRun returns the longest run of combining marks in s, counting
+// across zero-width joiners and non-joiners, which are not marks but do not
+// end a run either.
+func longestMarkRun(s string) int {
+	longest, run := 0, 0
+	for _, r := range s {
+		switch {
+		case isMark(r):
+			run++
+			longest = max(longest, run)
+		case !isJoiner(r):
+			run = 0
+		}
+	}
+	return longest
+}
+
+// Joiners between combining marks must not reset the mark cap: the joiners
+// are dropped afterwards, which would merge the runs on either side.
+func TestCleanNameMarksAcrossJoiners(t *testing.T) {
+	marks := func(n int) string { return strings.Repeat("\u0301", n) }
+	for _, in := range []string{
+		marks(12) + "\u200d\u200d" + marks(5) + "0",
+		"a" + marks(16) + "\u200d\u200d" + marks(16),
+		"a" + marks(16) + "\u200d" + marks(16) + "\u200d" + marks(16),
+		"a" + marks(16) + "\u200c" + marks(16) + "b",
+		"a" + marks(10) + "\u200d" + marks(10) + "b",
+	} {
+		out := cleanName(in)
+		if n := longestMarkRun(out); n > maxMarkRun {
+			t.Errorf("cleanName(%q) = %q has a run of %d marks", in, out, n)
+		}
+		if again := cleanName(out); again != out {
+			t.Errorf("cleanName not idempotent: %q -> %q -> %q", in, out, again)
+		}
+	}
+}
+
 // Names with nothing a reader can see are treated as no name at all.
 func TestCleanNameBlank(t *testing.T) {
 	for _, in := range []string{
@@ -146,7 +184,9 @@ func TestCleanNameAcceptsWhatTheClientAllows(t *testing.T) {
 }
 
 func FuzzCleanName(f *testing.F) {
-	for _, s := range []string{"Sam", "👨\u200d👩\u200d👧", "a\u200d", "\u200b   x", "🇳🇬🇳", "e\u0301\u0301\u0301", "\xff\xfe", "\u2800", "a" + strings.Repeat("\u0301", 70)} {
+	for _, s := range []string{"Sam", "👨\u200d👩\u200d👧", "a\u200d", "\u200b   x", "🇳🇬🇳", "e\u0301\u0301\u0301", "\xff\xfe", "\u2800", "a" + strings.Repeat("\u0301", 70),
+		strings.Repeat("\u0301", 12) + "\u200d\u200d" + strings.Repeat("\u0301", 5) + "0",
+		"a" + strings.Repeat("\u0301", 16) + "\u200d" + strings.Repeat("\u0301", 16) + "\u200d" + strings.Repeat("\u0301", 16)} {
 		f.Add(s)
 	}
 	f.Fuzz(func(t *testing.T, in string) {
@@ -177,6 +217,9 @@ func FuzzCleanName(f *testing.F) {
 		}
 		if out != "" && !hasVisible(out) {
 			t.Fatalf("nothing visible: %q", out)
+		}
+		if n := longestMarkRun(out); n > maxMarkRun {
+			t.Fatalf("run of %d marks: %q", n, out)
 		}
 		if again := cleanName(out); again != out {
 			t.Fatalf("not idempotent: %q -> %q", out, again)

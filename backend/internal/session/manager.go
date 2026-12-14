@@ -143,11 +143,14 @@ func cleanName(name string) string {
 		if dropRune(r) {
 			continue
 		}
+		// Joiners do not end a run of marks: they can sit between marks
+		// and are dropped below when nothing visible surrounds them, which
+		// would join the runs on either side.
 		if isMark(r) {
 			if marks++; marks > maxMarkRun {
 				continue
 			}
-		} else {
+		} else if !isJoiner(r) {
 			marks = 0
 		}
 		kept = append(kept, r)
