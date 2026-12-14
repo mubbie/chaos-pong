@@ -20,7 +20,6 @@ const (
 	// 120/s burst with 100/s sustained handles that comfortably.
 	rateBurst    = 120 // max tokens in bucket
 	ratePerSec   = 100 // tokens refilled per second
-	rateInterval = 10 * time.Millisecond // refill check interval
 )
 
 // MessageRouter routes decoded messages from a client.
@@ -135,7 +134,7 @@ func (c *Client) ReadPump(router MessageRouter) {
 	})
 
 	// Token bucket rate limiter
-	tokens := rateBurst
+	tokens := float64(rateBurst)
 	lastRefill := time.Now()
 
 	for {
@@ -150,14 +149,14 @@ func (c *Client) ReadPump(router MessageRouter) {
 		// Refill tokens based on elapsed time
 		now := time.Now()
 		elapsed := now.Sub(lastRefill).Seconds()
-		tokens += int(elapsed * float64(ratePerSec))
+		tokens += elapsed * ratePerSec
 		if tokens > rateBurst {
 			tokens = rateBurst
 		}
 		lastRefill = now
 
 		// Check rate limit
-		if tokens <= 0 {
+		if tokens < 1 {
 			// Drop the message silently (client is flooding)
 			continue
 		}

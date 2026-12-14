@@ -139,6 +139,10 @@ func (r *GameRoom) Run() {
 		select {
 		case <-ticker.C:
 			r.mu.Lock()
+			if r.stopped {
+				r.mu.Unlock()
+				return
+			}
 
 			// Skip countdown progress while paused
 			if r.Paused {
@@ -172,6 +176,10 @@ playing:
 	log.Printf("[game] room %s playing", r.ID)
 
 	r.mu.Lock()
+	if r.stopped {
+		r.mu.Unlock()
+		return
+	}
 	r.Status = StatusPlaying
 	r.mu.Unlock()
 
@@ -181,6 +189,10 @@ playing:
 		select {
 		case <-ticker.C:
 			r.mu.Lock()
+			if r.stopped {
+				r.mu.Unlock()
+				return
+			}
 
 			// Skip all physics while paused — still broadcast state so clients see "PAUSED"
 			if r.Paused {
@@ -204,19 +216,9 @@ playing:
 				r.checkExtraBallWalls(&r.ExtraBalls[i])
 				r.checkExtraBallPaddle(&r.ExtraBalls[i])
 			}
-			// Check extra ball scoring (reverse iterate to safely remove)
-			for i := len(r.ExtraBalls) - 1; i >= 0; i-- {
-				if scored, side := r.checkExtraBallScoring(&r.ExtraBalls[i]); scored {
-					r.ExtraBalls = append(r.ExtraBalls[:i], r.ExtraBalls[i+1:]...)
-					r.PowerUps.OnScore(r.buildEffectContext)
-					r.handleScore(side)
-					if r.checkWin() {
-						state := r.buildState()
-						r.mu.Unlock()
-						r.broadcast(state)
-						return
-					}
-				}
+			if r.scoreExtraBall() && r.checkWin() {
+				r.finishLocked()
+				return
 			}
 
 			// Power-up tick: spawning + effect expiry
@@ -257,9 +259,7 @@ playing:
 				r.handleScore(scoringSide)
 
 				if r.checkWin() {
-					state := r.buildState()
-					r.mu.Unlock()
-					r.broadcast(state)
+					r.finishLocked()
 					return
 				}
 			}
@@ -274,6 +274,18 @@ playing:
 			return
 		}
 	}
+}
+
+// A goal ends the rally and handleScore clears every extra ball.
+func (r *GameRoom) scoreExtraBall() bool {
+	for i := len(r.ExtraBalls) - 1; i >= 0; i-- {
+		if scored, side := r.checkExtraBallScoring(&r.ExtraBalls[i]); scored {
+			r.PowerUps.OnScore(r.buildEffectContext)
+			r.handleScore(side)
+			return true
+		}
+	}
+	return false
 }
 
 // handleScore increments the scorer's score, fires the callback, and resets the ball.
@@ -329,27 +341,23 @@ func (r *GameRoom) checkWin() bool {
 
 	r.Status = StatusFinished
 
-	// If Stop() was already called (e.g. tournament cancel or forfeit),
-	// don't fire onEnd — the caller of Stop() handles cleanup instead.
-	if r.stopped {
-		return true
-	}
-	r.ended = true
-
-	var winner *Player
-	if p1 > p2 {
-		winner = r.Player1
-	} else {
-		winner = r.Player2
-	}
-
-	log.Printf("[game] room %s: %s wins! (%d - %d)",
-		r.ID, winner.Name, r.Player1.Score, r.Player2.Score)
-
-	if r.onEnd != nil {
-		r.onEnd(r.ID, winner.ID, winner.Name, r.Player1.Score, r.Player2.Score, r.Stats)
-	}
+	r.ended = !r.stopped
 	return true
+}
+
+// finishLocked consumes the room lock. Session callbacks can acquire the
+// manager lock while other goroutines hold it and request a room snapshot.
+func (r *GameRoom) finishLocked() {
+	state, stats, ended := r.buildState(), r.Stats, r.ended
+	r.mu.Unlock()
+	if ended && r.onEnd != nil {
+		winner := state.Player1
+		if state.Player2.Score > winner.Score {
+			winner = state.Player2
+		}
+		r.onEnd(r.ID, winner.ID, winner.Name, state.Player1.Score, state.Player2.Score, stats)
+	}
+	r.broadcast(state)
 }
 
 // spawnExtraBalls creates 1-2 extra balls at center with random angles.
