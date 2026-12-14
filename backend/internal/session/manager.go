@@ -985,13 +985,15 @@ func (m *Manager) createTournamentRoom(t *tournament.Tournament, p1, p2 tourname
 		if t.GetActiveRoomID() == endRoomID {
 			t.SetActiveRoomID("")
 		}
-		m.finishRoom(endRoomID, []*ws.Client{c1, c2}, gameEndPayload{
+		if !m.finishRoom(endRoomID, []*ws.Client{c1, c2}, gameEndPayload{
 			WinnerID:   winnerID,
 			WinnerName: winnerName,
 			FinalScore: finalScore{Player1: p1Score, Player2: p2Score},
 			RoomID:     endRoomID,
 			Stats:      &stats,
-		}, true)
+		}, true) {
+			return // already finished by a forfeit or cancellation
+		}
 
 		// If tournament was cancelled/removed while match was in progress, skip tournament logic.
 		// Players will return to lobby via normal game-end flow since their tournamentID was cleared.
@@ -1185,10 +1187,12 @@ func (m *Manager) handleLeaveTournament(client *ws.Client) {
 	if state != tournament.StateLobby && state != tournament.StateComplete {
 		log.Printf("[tournament] %s cancelled: %s left (state=%d)", code, client.ID, state)
 
-		// Force-stop any active match
+		// Force-stop any active match. A match that has already ended on its
+		// own is left to its end-of-match callback, which is waiting for
+		// lobbyMu and reports the real result; finishing it here as well
+		// would send its players a second game_end.
 		activeRoom := t.GetActiveRoomID()
-		if room := m.GetRoom(activeRoom); activeRoom != "" && room != nil {
-			room.Stop()
+		if room := m.GetRoom(activeRoom); activeRoom != "" && room != nil && room.Stop() {
 			t.SetActiveRoomID("")
 
 			// Send game_end (forfeit) to both players in the match
@@ -1277,17 +1281,6 @@ func (m *Manager) clearTournamentIDs(t *tournament.Tournament) {
 			c.ClearTournamentID(t.Code)
 		}
 	}
-}
-
-// RemoveRoom cleans up a finished room.
-func (m *Manager) RemoveRoom(roomID string) {
-	func() {
-		m.mu.Lock()
-		defer m.mu.Unlock()
-		delete(m.rooms, roomID)
-	}()
-	m.takeSpectators(roomID)
-	log.Printf("[manager] room %s removed", roomID)
 }
 
 // HandleDisconnect handles a player disconnecting.
@@ -1657,13 +1650,15 @@ func (m *Manager) startRoom(c1, c2 *ws.Client, name1, name2 string, scoreToWin i
 		m.lobbyMu.Lock()
 		defer m.lobbyMu.Unlock()
 
-		m.finishRoom(roomID, []*ws.Client{c1, c2}, gameEndPayload{
+		if !m.finishRoom(roomID, []*ws.Client{c1, c2}, gameEndPayload{
 			WinnerID:   winnerID,
 			WinnerName: winnerName,
 			FinalScore: finalScore{Player1: p1Score, Player2: p2Score},
 			RoomID:     roomID,
 			Stats:      &stats,
-		}, true)
+		}, true) {
+			return // already finished by a forfeit
+		}
 		m.hook("end:notified")
 
 		// Offer a rematch only to players who are still connected: a
@@ -1725,7 +1720,14 @@ func (m *Manager) startRoom(c1, c2 *ws.Client, name1, name2 string, scoreToWin i
 // join_queue) is not refused as coming from someone still in a game.
 // players receive payload; spectators receive a copy marked IsSpectator,
 // with the match stats when withStats is set. Callers hold lobbyMu.
-func (m *Manager) finishRoom(roomID string, players []*ws.Client, payload gameEndPayload, withStats bool) {
+//
+// Only the first call for a room does anything; it reports whether this
+// call was that one, so a forfeit and the room's own end-of-match callback
+// never both report the end.
+func (m *Manager) finishRoom(roomID string, players []*ws.Client, payload gameEndPayload, withStats bool) bool {
+	if m.takeRoom(roomID) == nil {
+		return false
+	}
 	for _, c := range players {
 		c.ClearRoomID(roomID)
 	}
@@ -1733,7 +1735,7 @@ func (m *Manager) finishRoom(roomID string, players []*ws.Client, payload gameEn
 	for _, s := range specs {
 		s.ClearRoomID("spec:" + roomID)
 	}
-	m.RemoveRoom(roomID)
+	log.Printf("[manager] room %s removed", roomID)
 
 	for _, c := range players {
 		c.SendMessage("game_end", payload)
@@ -1746,6 +1748,7 @@ func (m *Manager) finishRoom(roomID string, players []*ws.Client, payload gameEn
 	for _, s := range specs {
 		s.SendMessage("game_end", specPayload)
 	}
+	return true
 }
 
 // completeTournament frees the participants of a finished tournament, then

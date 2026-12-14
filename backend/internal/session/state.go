@@ -23,6 +23,15 @@ func (m *Manager) addRoom(roomID string, room *game.GameRoom) {
 	m.rooms[roomID] = room
 }
 
+// takeRoom removes a room and returns it, or nil if it was already gone.
+func (m *Manager) takeRoom(roomID string) *game.GameRoom {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	room := m.rooms[roomID]
+	delete(m.rooms, roomID)
+	return room
+}
+
 // roomWithPlayer returns the room a client is playing in, if any.
 func (m *Manager) roomWithPlayer(clientID string) (string, *game.GameRoom) {
 	m.mu.RLock()
