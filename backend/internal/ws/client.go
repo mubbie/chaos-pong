@@ -2,6 +2,7 @@ package ws
 
 import (
 	"log"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -18,8 +19,14 @@ const (
 	// Rate limiting: allow a burst of messages, then throttle.
 	// A 60 tick/s game client sends ~60 player_input/s + pings.
 	// 120/s burst with 100/s sustained handles that comfortably.
-	rateBurst    = 120 // max tokens in bucket
-	ratePerSec   = 100 // tokens refilled per second
+	rateBurst  = 120 // max tokens in bucket
+	ratePerSec = 100 // tokens refilled per second
+
+	// A client that has more than floodLimit messages dropped within one
+	// second is flooding rather than lagging, and is disconnected. Reading
+	// and discarding an unbounded stream would otherwise cost CPU that the
+	// game loops need.
+	floodLimit = 200
 )
 
 // MessageRouter routes decoded messages from a client.
@@ -30,16 +37,16 @@ type MessageRouter interface {
 
 // Client represents a single WebSocket connection.
 type Client struct {
-	ID     string
-	Name   string
-	Conn   *websocket.Conn
-	Hub    *Hub
-	Send   chan []byte
+	ID           string
+	Name         string
+	Conn         *websocket.Conn
+	Hub          *Hub
+	Send         chan []byte
 	RoomID       string
 	TournamentID string
 	router       MessageRouter
-	mu     sync.Mutex
-	closed bool
+	mu           sync.Mutex
+	closed       bool
 }
 
 // SendMessage marshals and enqueues a message for the write pump.
@@ -136,6 +143,9 @@ func (c *Client) ReadPump(router MessageRouter) {
 	// Token bucket rate limiter
 	tokens := float64(rateBurst)
 	lastRefill := time.Now()
+	dropped := 0
+	dropWindow := lastRefill
+	loggedInvalid := false
 
 	for {
 		_, message, err := c.Conn.ReadMessage()
@@ -157,19 +167,48 @@ func (c *Client) ReadPump(router MessageRouter) {
 
 		// Check rate limit
 		if tokens < 1 {
-			// Drop the message silently (client is flooding)
+			if now.Sub(dropWindow) > time.Second {
+				dropWindow, dropped = now, 0
+			}
+			dropped++
+			if dropped > floodLimit {
+				log.Printf("[client] disconnecting %s: message flood", c.ID)
+				c.Conn.WriteControl(websocket.CloseMessage,
+					websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "rate limit exceeded"),
+					time.Now().Add(time.Second))
+				return
+			}
 			continue
 		}
 		tokens--
 
 		env, err := ParseEnvelope(message)
 		if err != nil {
-			log.Printf("[client] invalid message from %s: %v", c.ID, err)
+			// Log once per connection so a misbehaving client cannot flood the log.
+			if !loggedInvalid {
+				loggedInvalid = true
+				log.Printf("[client] invalid message from %s: %v", c.ID, err)
+			}
 			continue
 		}
 
-		router.RouteMessage(c, env)
+		if !c.route(router, env) {
+			return
+		}
 	}
+}
+
+// route hands one message to the router. A panic in a handler is logged and
+// closes only this connection instead of crashing the server for everyone.
+func (c *Client) route(router MessageRouter, env Envelope) (ok bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("[client] panic handling %q from %s: %v\n%s", env.Type, c.ID, r, debug.Stack())
+			ok = false
+		}
+	}()
+	router.RouteMessage(c, env)
+	return true
 }
 
 // WritePump writes messages from the Send channel to the WebSocket.

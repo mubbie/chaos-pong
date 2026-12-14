@@ -31,6 +31,10 @@ func HandleWebSocket(hub *Hub, router MessageRouter, checkOrigin OriginChecker) 
 	}
 
 	return func(w http.ResponseWriter, r *http.Request) {
+		if hub.Full() {
+			http.Error(w, "server is full, try again shortly", http.StatusServiceUnavailable)
+			return
+		}
 		conn, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
 			log.Printf("[ws] upgrade error: %v", err)

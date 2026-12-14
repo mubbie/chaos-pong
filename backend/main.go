@@ -20,6 +20,7 @@ func main() {
 	cfg := config.Load()
 
 	hub := ws.NewHub()
+	hub.MaxClients = cfg.MaxConnections
 	go hub.Run()
 
 	queue := matchmaking.NewQueue()
@@ -47,5 +48,9 @@ func main() {
 	if err := srv.Shutdown(ctx); err != nil {
 		log.Printf("Shutdown error: %v", err)
 	}
+	// Shutdown does not touch upgraded WebSocket connections. Close them
+	// with "going away" so browsers reconnect (to the new instance during a
+	// deploy) instead of seeing an abnormal closure.
+	hub.CloseAll(5 * time.Second)
 	log.Println("Server stopped")
 }

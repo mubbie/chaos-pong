@@ -3,6 +3,9 @@ package ws
 import (
 	"log"
 	"sync"
+	"time"
+
+	"github.com/gorilla/websocket"
 )
 
 // Hub maintains the set of active clients and handles registration.
@@ -11,6 +14,10 @@ type Hub struct {
 	mu         sync.RWMutex
 	register   chan *Client
 	unregister chan *Client
+
+	// MaxClients caps concurrent connections; 0 means no limit.
+	// Set it before the hub starts serving.
+	MaxClients int
 }
 
 // NewHub creates a new Hub.
@@ -56,4 +63,30 @@ func (h *Hub) ClientCount() int {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	return len(h.clients)
+}
+
+// Full reports whether the hub has reached MaxClients.
+func (h *Hub) Full() bool {
+	return h.MaxClients > 0 && h.ClientCount() >= h.MaxClients
+}
+
+// CloseAll sends every client a "going away" close frame so browsers
+// reconnect promptly, then waits up to timeout for the connections to drain.
+func (h *Hub) CloseAll(timeout time.Duration) {
+	h.mu.RLock()
+	clients := make([]*Client, 0, len(h.clients))
+	for _, c := range h.clients {
+		clients = append(clients, c)
+	}
+	h.mu.RUnlock()
+
+	msg := websocket.FormatCloseMessage(websocket.CloseGoingAway, "server restarting")
+	deadline := time.Now().Add(timeout)
+	for _, c := range clients {
+		c.Conn.WriteControl(websocket.CloseMessage, msg, deadline)
+		c.Conn.Close()
+	}
+	for h.ClientCount() > 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
 }

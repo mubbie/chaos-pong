@@ -20,6 +20,11 @@ type Config struct {
 	// Env: STATIC_DIR. Default: auto-detect ../client/dist or ../client.
 	StaticDir string
 
+	// MaxConnections caps concurrent WebSocket connections; further
+	// connections get 503. Each idle connection costs about 20 KB.
+	// Env: MAX_CONNECTIONS. Default: 2000. 0 disables the limit.
+	MaxConnections int
+
 	// Environment name: "development" or "production".
 	// Env: ENV. Default: "development".
 	Env string
@@ -31,6 +36,7 @@ func Load() *Config {
 		Port:           getEnvInt("PORT", 8080),
 		AllowedOrigins: getEnvList("ALLOWED_ORIGINS", []string{"*"}),
 		StaticDir:      getEnvStr("STATIC_DIR", ""),
+		MaxConnections: getEnvInt("MAX_CONNECTIONS", 2000),
 		Env:            getEnvStr("ENV", "development"),
 	}
 
@@ -82,7 +88,7 @@ func (c *Config) IsOriginAllowed(origin string) bool {
 }
 
 func (c *Config) log() {
-	log.Printf("[config] env=%s port=%d static_dir=%s", c.Env, c.Port, c.StaticDir)
+	log.Printf("[config] env=%s port=%d static_dir=%s max_connections=%d", c.Env, c.Port, c.StaticDir, c.MaxConnections)
 	if c.AllowsAllOrigins() {
 		if c.IsProduction() {
 			log.Println("[config] WARNING: ALLOWED_ORIGINS=* in production — set explicit origins!")
