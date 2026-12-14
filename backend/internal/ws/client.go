@@ -130,11 +130,30 @@ func (c *Client) GetRoomID() string {
 	return c.RoomID
 }
 
+// ClearRoomID clears the room ID if it is still roomID, so a stale cleanup
+// cannot pull the client out of a room it has since moved to.
+func (c *Client) ClearRoomID(roomID string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.RoomID == roomID {
+		c.RoomID = ""
+	}
+}
+
 // SetTournamentID safely sets the tournament code for this client.
 func (c *Client) SetTournamentID(code string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.TournamentID = code
+}
+
+// ClearTournamentID clears the tournament code if it is still code.
+func (c *Client) ClearTournamentID(code string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.TournamentID == code {
+		c.TournamentID = ""
+	}
 }
 
 // GetTournamentID safely gets the tournament code for this client.
