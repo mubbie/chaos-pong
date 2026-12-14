@@ -35,3 +35,36 @@ test('reconnects cannot replace an active socket or replay stale events', (t) =>
   assert.equal(sockets.length, 3);
   manager.disconnect();
 });
+
+test('a connection after a lost one is reported as a reconnect', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const sockets = [];
+  class FakeSocket {
+    static CONNECTING = 0;
+    static OPEN = 1;
+    readyState = 0;
+    constructor() { sockets.push(this); }
+    open() { this.readyState = 1; this.onopen(); }
+    close() { this.readyState = 3; }
+  }
+  globalThis.WebSocket = FakeSocket;
+  globalThis.location = { protocol: 'http:', host: 'example.test' };
+  const manager = SocketManager.getInstance();
+  const events = [];
+  const onReconnect = () => events.push('reconnected');
+  const onConnect = () => events.push('connected');
+  manager.on('_reconnected', onReconnect);
+  manager.on('_connected', onConnect);
+  t.after(() => {
+    manager.off('_reconnected', onReconnect);
+    manager.off('_connected', onConnect);
+    manager.disconnect();
+  });
+
+  manager.connect();
+  sockets.at(-1).open();
+  sockets.at(-1).onclose(); // dropped mid-match
+  t.mock.timers.tick(1000); // automatic reconnect
+  sockets.at(-1).open();
+  assert.deepEqual(events.slice(-3), ['connected', 'reconnected', 'connected']);
+});

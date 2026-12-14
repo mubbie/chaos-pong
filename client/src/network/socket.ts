@@ -17,6 +17,7 @@ export class SocketManager {
   private reconnectAttempts: number = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private intentionalClose: boolean = false;
+  private hasOpened: boolean = false;
 
   private constructor() {}
 
@@ -44,6 +45,10 @@ export class SocketManager {
       this._connected = true;
       this.reconnectAttempts = 0;
       console.log('[socket] connected');
+      // The server sees a new connection as a new player: whatever the old
+      // one was doing (a match, a lobby, a tournament spot) has ended.
+      if (this.hasOpened) this.dispatch('_reconnected', {});
+      this.hasOpened = true;
       this.dispatch('_connected', {});
     };
 

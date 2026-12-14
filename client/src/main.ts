@@ -1018,8 +1018,43 @@ socket.on('welcome', (payload: { id: string }) => {
 
 // --- Connection status ---
 // --- Connection status (single consolidated handler) ---
+// The server ends a match, spectating, a lobby or a tournament spot as soon as
+// the connection drops, and a reconnect is a new player to it. Anything still
+// on screen from before is dead, so go back to the lobby and say why.
+socket.on('_reconnected', () => {
+  const wasPlaying = phaserGame !== null && !isSpectating;
+  const wasInTournament = currentTournamentCode !== '';
+  hidePauseMenu();
+  mobileHud.classList.add('hidden');
+  if (phaserGame) {
+    phaserGame.destroy(true);
+    phaserGame = null;
+  }
+  gameContainer.classList.add('hidden');
+  gameContainer.innerHTML = '';
+  currentRoomId = '';
+  isSpectating = false;
+  currentTournamentCode = '';
+  lastTournamentState = null;
+  continueSent = false;
+  inPrivateLobby = false;
+  tournamentBracket.classList.add('hidden');
+  tournamentLobby.classList.add('hidden');
+  championCelebration.classList.add('hidden');
+  privateLobby.classList.add('hidden');
+  lobby.classList.remove('hidden');
+  if (wasPlaying || wasInTournament) {
+    lastResult.textContent = wasPlaying
+      ? 'Connection lost. That match has ended.'
+      : 'Connection lost. You have left the tournament.';
+    lastResult.style.color = '#f87171';
+    setTimeout(() => { lastResult.textContent = ''; lastResult.style.color = ''; }, 5000);
+  }
+});
+
 socket.on('_connected', () => {
   queueStatus.textContent = '';
+  queueStatus.style.color = '';
   joinBtn.disabled = false;
   socket.send('list_matches', {});
   startMatchListPolling();
