@@ -20,18 +20,19 @@ COPY client/ ./
 RUN npm run build
 
 # --- Stage 2: Build backend ---
-FROM golang:1.25-alpine AS backend
+FROM golang:1.27-alpine AS backend
 
 WORKDIR /build/backend
 COPY backend/go.mod backend/go.sum* ./
 RUN go mod download
 COPY backend/ ./
-RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /chaos-pong main.go
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /chaos-pong main.go
 
 # --- Stage 3: Production image ---
-FROM alpine:3.21
+FROM alpine:3.24
 
-RUN apk add --no-cache ca-certificates tzdata
+RUN apk add --no-cache ca-certificates tzdata \
+    && addgroup -S app && adduser -S -G app -H app
 
 WORKDIR /app
 
@@ -49,5 +50,8 @@ ENV ENV=production \
     STATIC_DIR=./client/dist
 
 EXPOSE 8080
+
+# The server only reads its files and listens on an unprivileged port.
+USER app
 
 CMD ["./chaos-pong"]

@@ -67,8 +67,8 @@ The Vite dev server proxies `/ws` and `/api` requests to the Go backend on `:808
 # Build
 docker build -t chaos-pong .
 
-# Run
-docker run -p 8080:8080 chaos-pong
+# Run (the image runs in production mode, which requires an origin allowlist)
+docker run -p 8080:8080 -e ALLOWED_ORIGINS=http://localhost:8080 chaos-pong
 
 # Visit http://localhost:8080
 ```
@@ -85,6 +85,7 @@ The app is deployed on [Render](https://render.com) as a Docker web service. Ren
 | `ENV`             | `development`   | `development` or `production`                        |
 | `ALLOWED_ORIGINS` | `*`             | Comma-separated WebSocket origin allowlist            |
 | `STATIC_DIR`      | auto-detect     | Path to built frontend assets                        |
+| `MAX_CONNECTIONS` | `2000`          | Concurrent WebSocket limit (`0` = unlimited); extra connections get 503 |
 
 For production, set `ALLOWED_ORIGINS` to your domain (e.g. `https://chaos-pong.onrender.com`).
 
@@ -117,8 +118,8 @@ chaos-pong/
 - **Server-authoritative** — the Go backend owns all game state. Clients only send paddle direction (`-1`, `0`, `1`).
 - **60 tick/s game loop** — server runs physics, collision detection, and scoring at 60 FPS, broadcasting state via WebSocket.
 - **WebSocket protocol** — JSON envelope `{type, payload}` for all messages.
-- **Token-bucket rate limiting** — WebSocket messages are rate-limited (120 burst, 100/s sustained).
-- **Graceful shutdown** — SIGINT/SIGTERM triggers a 10-second drain before exit.
+- **Token-bucket rate limiting** — WebSocket messages are rate-limited (120 burst, 100/s sustained); a client that keeps flooding is disconnected.
+- **Graceful shutdown** — SIGINT/SIGTERM stops new connections, drains HTTP requests for up to 10 seconds, then closes WebSockets with "going away" so browsers reconnect.
 
 ## Visual Effects
 
